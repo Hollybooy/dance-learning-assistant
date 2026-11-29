@@ -4,7 +4,8 @@
 1. 麦克风常驻采集 16kHz 单声道 PCM，能量 VAD 切出一句话；
 2. faster-whisper（CPU int8）识别中文，必须包含唤醒词「小教练」；
 3. 固定指令先用规则解析（低延迟），播放指定课程等模糊意图交给 Ollama
-   Qwen2.5-1.5B 输出 JSON；Ollama 不可用时自动回退规则与标题模糊匹配；
+   Qwen2.5-0.5B 输出 JSON（num_gpu=0，强制 CPU，不跟姿态推理抢显卡）；
+   Ollama 不可用时自动回退规则与标题模糊匹配；
 4. 通过 /ws/voice 把识别文本与指令推给前端执行。
 
 依赖：faster-whisper、sounddevice；Ollama 可选（默认 http://127.0.0.1:11434）。
@@ -27,10 +28,15 @@ import numpy as np
 
 from ..config import (
     BACKEND_DIR,
+    OLLAMA_KEEP_ALIVE,
     OLLAMA_MODEL,
+    OLLAMA_NUM_GPU,
+    OLLAMA_NUM_THREAD,
     OLLAMA_URL,
+    VOICE_CPU_THREADS,
     VOICE_ENABLED,
     VOICE_SAMPLE_RATE,
+    VOICE_SILENCE_SECONDS,
     VOICE_WAKE_WORD,
     WHISPER_COMPUTE,
     WHISPER_MODEL,
@@ -193,14 +199,23 @@ class WhisperAsr:
                     model_dir = ensure_whisper_dir(WHISPER_MODEL, models_root)
                 except Exception as exc:  # noqa: BLE001 - 交给 faster-whisper 自带下载
                     logger.warning("Whisper 模型预下载失败（%s），改用内置下载器重试", exc)
-            logger.info("加载 Whisper 模型：%s", model_dir)
+            logger.info("加载 Whisper 模型：%s（CPU %d 线程）", model_dir, VOICE_CPU_THREADS)
+            # 显式 CPU + 限线程：语音是后台低频任务，绝不能和实时姿态推理抢核
             if (model_dir / "model.bin").exists():
-                self._model = WhisperModel(str(model_dir), device="cpu", compute_type=WHISPER_COMPUTE)
+                self._model = WhisperModel(
+                    str(model_dir),
+                    device="cpu",
+                    compute_type=WHISPER_COMPUTE,
+                    cpu_threads=VOICE_CPU_THREADS,
+                    num_workers=1,
+                )
             else:
                 self._model = WhisperModel(
                     whisper_repo_id(WHISPER_MODEL),
                     device="cpu",
                     compute_type=WHISPER_COMPUTE,
+                    cpu_threads=VOICE_CPU_THREADS,
+                    num_workers=1,
                     download_root=str(models_root),
                 )
 
@@ -214,6 +229,8 @@ class WhisperAsr:
             vad_filter=False,
             condition_on_previous_text=False,
             initial_prompt=_INITIAL_PROMPT,
+            # 只要文本不要时间戳：实测省 ~0.09s/句，命令识别用不到分段时刻
+            without_timestamps=True,
         )
         return "".join(segment.text for segment in segments).strip()
 
@@ -240,7 +257,15 @@ def _ollama_intent(query: str, titles: List[str]) -> Optional[Dict[str, Any]]:
         ],
         "stream": False,
         "format": "json",
-        "options": {"temperature": 0, "num_predict": 64},
+        # num_gpu=0：把这层压到 CPU，GPU 留给姿态推理（DirectML），避免实时骨架被抢出长尾
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "options": {
+            "temperature": 0,
+            "num_predict": 64,
+            "num_gpu": OLLAMA_NUM_GPU,
+            # 限线程：4 核机器上让 Ollama 别把 CPU 占满，否则实时链路被语音打断
+            "num_thread": OLLAMA_NUM_THREAD,
+        },
     }
     request = urllib.request.Request(
         f"{OLLAMA_URL}/api/chat",
@@ -338,7 +363,7 @@ class MicrophoneVad:
 
             frames.append(chunk)
             silence = silence + 0.1 if rms < threshold * 0.8 else 0.0
-            if (silence >= 0.6 and len(frames) >= 5) or len(frames) >= 60:
+            if (silence >= VOICE_SILENCE_SECONDS and len(frames) >= 4) or len(frames) >= 60:
                 audio = np.concatenate(frames)
                 speaking = False
                 frames = []

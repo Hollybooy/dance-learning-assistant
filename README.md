@@ -112,15 +112,25 @@ python run.py
 | 措施 | 说明 |
 |------|------|
 | 2 帧在途 | 前端最多同时有 2 帧未回包，吞吐不再被单次往返卡死，端到端延时仍只有一帧左右 |
+| 抓帧同步 | `requestVideoFrameCallback` 等到摄像头出新帧才抓图，不重复发同一帧；顺带测出摄像头自身出帧延迟 |
 | 服务端丢帧 | 新帧到达时若上一帧仍在推理，直接丢弃，链路始终处理最新画面 |
 | 推理串行 | 每个 MediaPipe 实例固定单线程执行器，避免实例并发不安全与 CPU 抢占 |
-| 推理后端 | 默认 `POSE_BACKEND=mediapipe`（VIDEO 模式带跨帧跟踪，暗光下丢帧约为 ONNX 的 1/3）；要跑 GPU 实验设 `onnx` + `ORT_PROVIDER=dml` |
+| 推理后端 | 默认 `POSE_BACKEND=onnx` + `ORT_PROVIDER=dml`，姿态推理独立显卡独占 GPU；ONNX 姿态网络单帧实测 3.2ms（256×256），整帧含解码/掩码约 9–18ms |
+| 显式选卡 | `DANCEMATE_DML_DEVICE` 按厂商或适配器号绑定独显（双显卡笔记本默认可能落到核显，核显慢约 8 倍）；启动日志与 `/api/perf` 可查实际设备 |
+| 线程优先级 | Windows 上推理线程提到 `ABOVE_NORMAL`，减少被编码/音频线程抢占的长尾 |
+| 平滑档位 | `DANCEMATE_POSE_SMOOTH=light`（默认）漂移帧不沿用、静止跟随滞后约 5ms；`on` 更稳，`off` 只去噪不插值 |
+| 资源分工 | whisper 识别、Kokoro 合成、Ollama 意图解析全在 CPU，语音负载不抢 GPU，骨架帧率不受播报影响 |
+| 语音限线程 | `DANCEMATE_VOICE_THREADS` / `DANCEMATE_TTS_THREADS` / `DANCEMATE_OLLAMA_NUM_THREAD` 限制后台线程数，4 核机器上不把 CPU 占满 |
+| 暗光回退 | ONNX 无跨帧跟踪，暗光丢帧高于 MediaPipe（322 帧实测 38% vs 12%）；稳定器补帧 + 前端渐隐缓解，想更稳可临时设 `mediapipe` |
 | 轻量模型 | `POSE_MODEL_COMPLEXITY=0`（Lite）；采集保持摄像头原始比例、长边压到 480，JPEG q=0.55 |
 | 阴影复用 | 默认 `MASK_BACKEND=blazepose`：人物掩码直接取姿态模型的分割输出，不再多跑一路 YOLO |
 | 端上绘制 | 服务端只回 33 个关键点 + 96×96 掩码，骨架与阴影由 Canvas 绘制 |
 | 关闭心跳 | 启动参数 `ws_ping_interval=None`，减少控制帧干扰 |
 
-界面右上角会显示 `延时 xx ms · 推理 xx ms`（RTT 为端到端往返）。
+界面右上角会显示 `延时 xx ms · 推理 xx ms`（RTT 为端到端往返）；打开设置里的「性能面板」
+还能看到 JPEG 编码耗时、抓帧→回显总时长和摄像头出帧延迟（`相机 xx ms`，超过 120ms
+通常是曝光不足或 OBS 之类的虚拟摄像头）。想知道姿态推理到底跑在哪块卡上，直接访问
+`GET /api/perf`，`device` 应显示独立显卡、`providers` 里应有 `DmlExecutionProvider`。
 
 ## 人物阴影与显示开关
 
@@ -140,6 +150,23 @@ python run.py
 骨架线透明度 0.8、关节点 0.45，避免抢走阴影的视觉焦点。竖版灵动岛另有两个开关：
 「教学骨架」控制教学画面上的橙色叠加，「FULL」把摄像头画面改为全屏叠加模式。
 
+骨架由 **22 个关节圆点**（肩/肘/腕 + 拇指/食指/小指 + 髋/膝/踝 + 脚跟/脚尖）和 26 条连线组成，
+面部另落 7 个小点（鼻尖、双眼、双耳、嘴角）做方位参照，画得比关节淡。头部不画面部点（鼻/眼/耳），而是取鼻子与双耳
+可见点的平均作为「头心」，由脖子连上去并在头心画一个点——人形是完整的，又不会
+出现"脸上一个鼻尖点"的怪异观感。头部三点都不可见时（背对镜头、低头出画）不画头部。
+
+单帧没检测到人时，服务端会沿用上一帧骨架最多 0.5 秒（`light` 档的 `hold_seconds`，
+`on` 档为 0.6 秒），并通过 `stale` / `held_ms` / `hold_ms` 告诉前端；前端在这段时间里把骨架与练习者阴影
+渐隐，到点自然消失而不是硬切。暗光、快速摆臂、短暂遮挡造成的 ONNX 丢帧因此几乎看不出来。
+
+**为什么以前经常"看不到腿和手"**：ONNX 版姿态模型对膝/踝/手指的 `visibility` 常年偏低（实测膝盖 11%、
+脚踝 12%、手 8% 的帧低于 0.3），而前端原先以 0.3 为硬门槛、且连线要求两端都过门槛——于是整条腿或整只手
+会被一次性剪掉，约 1/4 的帧至少缺一段。现在前端门槛降到 `MIN_VISIBILITY = 0.15`，0.15~0.3 的点以半透明
+淡画，线段不再整段消失。服务端同时补了两层兜底：检测器扑空时最多沿用旧 ROI 8 帧
+（`PERSON_HOLD_FRAMES`），姿态模型判低置信时按 1.35×/1.65× 放大 ROI 重试（`RESCUE_ENLARGE`，
+实测能救回约 15% 的帧、把检出率从 0.85 拉到 1.0）。`/api/perf` 的 `pose.hit_rate` /
+`rescue_hits` / `detect_misses` 可以直接看这些兜底是否在生效。
+
 教学画面左下角的 `重合 xx%` 是**教学剪影与你剪影的 IoU 重合度**：你的掩码先做水平翻转、
 再按髋部对齐 + 躯干缩放映射到教学帧坐标系，然后在 96×96 网格上算交并比，
 所以它反映的是"两个人身体占位有多接近"，不是动作对错评分。
@@ -157,7 +184,11 @@ python run.py
 
 页面打开后前端连 `/ws/voice`，后端才开始录音（关掉页面即停，不后台常驻）。链路是：
 能量 VAD 切句 → faster-whisper（CPU int8）识别中文 → 必须含唤醒词「小教练」→
-固定指令走规则解析，播放某个课程这类模糊意图交给 Ollama 上的 Qwen2.5-1.5B 输出 JSON。
+固定指令走规则解析，播放某个课程这类模糊意图交给 Ollama 上的 Qwen2.5-0.5B 输出 JSON。
+
+> **三层都压 CPU**：Whisper int8、Kokoro 合成、Ollama 意图解析都不占 GPU（请求里带
+> `options.num_gpu=0`），GPU 只留给姿态推理。否则 LLM 抢显卡会让在途帧推理变慢、
+> 被服务端 skip，实时骨架出现长尾卡顿。
 
 ```powershell
 cd backend
@@ -168,14 +199,15 @@ cd backend
 Ollama 与模型不走 pip：
 
 ```powershell
-ollama pull qwen2.5:1.5b-instruct
+ollama pull qwen2.5:0.5b-instruct     # 约 400MB，默认
+# ollama pull qwen2.5:1.5b-instruct   # 约 1GB，模糊说法理解更稳，改 DANCEMATE_OLLAMA_MODEL 即可
 ```
 
 > **国内下载实测**：Ollama 官方 registry 直连约 285–328 KB/s，走 7890 代理只有 14 KB/s（慢 20 倍以上），
-> 986MB 直连约 50 分钟。更快的是 ModelScope：同一个 Qwen2.5-1.5B q4_k_m GGUF 直连 **8.8 MB/s**，
+> 1.5B 的 986MB 直连约 50 分钟。更快的是 ModelScope：同一个 Qwen2.5 q4_k_m GGUF 直连 **8.8 MB/s**，
 > 1.04GB 约 2 分钟下完，写个 `FROM ./qwen2.5-1.5b-instruct-q4_k_m.gguf` 的 Modelfile，
 > 再 `ollama create qwen2.5:1.5b-instruct -f Modelfile` 即可（模板/系统提示可从 registry 同 tag 的
-> `application/vnd.ollama.image.template` / `...system` 层取）。
+> `application/vnd.ollama.image.template` / `...system` 层取）。0.5B 同理，体积约 400MB，直连也在可接受范围。
 
 可用指令：
 
@@ -348,18 +380,29 @@ WebSocket 协议：
 |------|------|------|
 | `DANCEMATE_SEGMENT_SECONDS` | 7 | 切片间隔 |
 | `DANCEMATE_TEACH_FPS` | 15 | 教学骨架采样帧率 |
-| `DANCEMATE_RECORD_FPS` | 24 | 回放录制帧率（实际约 20fps，受机器负载与网络影响）|
+| `DANCEMATE_RECORD_FPS` | 30 | 回放录制帧率（实际受机器负载与网络影响，`meta.fps` 记的是实测值）|
 | `DANCEMATE_POSE_COMPLEXITY` | 0 | 0=Lite，1=Full（更准但更慢） |
+| `DANCEMATE_POSE_BACKEND` | onnx | onnx（GPU）/ mediapipe（CPU）/ auto |
+| `DANCEMATE_ORT_PROVIDER` | dml | ONNX 执行提供程序：dml / cuda / cpu |
+| `DANCEMATE_DML_DEVICE` | auto | DirectML 绑哪块卡：auto / nvidia\|amd\|intel / 适配器号（如 1） |
+| `DANCEMATE_POSE_SMOOTH` | light | 骨架平滑档位：light（跟手）/ on（更稳）/ off（不插值） |
+| `DANCEMATE_POSE_PRIORITY` | 1 | 0 关闭推理线程优先级提升（仅 Windows） |
+| `DANCEMATE_VOICE_THREADS` | CPU 核数一半 | Whisper 的 CPU 线程数 |
+| `DANCEMATE_TTS_THREADS` | 2 | Kokoro 合成的 ONNX 线程数 |
+| `DANCEMATE_OLLAMA_NUM_THREAD` | CPU 核数一半 | Ollama 意图解析的 CPU 线程数 |
 | `DANCEMATE_MAX_UPLOAD_MB` | 800 | 上传大小上限 |
 | `DANCEMATE_DATA_DIR` | `backend/data` | 数据目录 |
 | `DANCEMATE_VOICE` | 1 | 0 关闭语音助手 |
 | `DANCEMATE_WAKE_WORD` | 小教练 | 唤醒词 |
+| `DANCEMATE_VOICE_SILENCE` | 0.3 | 说完多久判定结束（秒，按 100ms 一帧计；调大更稳、响应更慢） |
 | `DANCEMATE_WHISPER_MODEL` | whisper-base | 模型目录名，可换 whisper-small |
 | `DANCEMATE_WHISPER_COMPUTE` | int8 | CTranslate2 计算类型 |
 | `DANCEMATE_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama 地址 |
 | `DANCEMATE_TTS_BACKEND` | kokoro | 播报引擎：kokoro（本地合成）/ off（只用浏览器语音） |
 | `DANCEMATE_TTS_VOICE` | zf_xiaoxiao | Kokoro 普通话音色（另有 zf_xiaobei/zf_xiaoni/zm_yunxi 等） |
-| `DANCEMATE_OLLAMA_MODEL` | qwen2.5:1.5b-instruct | 意图解析模型 |
+| `DANCEMATE_OLLAMA_MODEL` | qwen2.5:0.5b-instruct | 意图解析模型（1.5b-instruct 更稳，约 1GB） |
+| `DANCEMATE_OLLAMA_NUM_GPU` | 0 | 0 强制 CPU，把 GPU 留给姿态推理 |
+| `DANCEMATE_OLLAMA_KEEP_ALIVE` | 15m | 模型闲置多久卸载，`-1` 常驻；太短会让每条指令多等 1~2 秒冷加载 |
 | `DANCEMATE_PROXY` | 自动探测 `127.0.0.1:7890` | 模型下载代理（仅镜像/官方源都慢时使用）|
 | `DANCEMATE_HF_ENDPOINT` | `https://hf-mirror.com` | HuggingFace 镜像 |
 | `DANCEMATE_NO_PROXY` | — | 设为 1 只直连，不做代理回退 |

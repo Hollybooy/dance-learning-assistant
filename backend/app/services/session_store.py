@@ -126,7 +126,10 @@ class SessionRecorder:
             "created_at": self.created_at,
             "duration": round(self.duration, 3),
             "frame_count": self.frame_count,
-            "fps": RECORD_FPS,
+            # 实际落盘帧率：浏览器抓帧卡住时真实只有 1~2fps，写死 RECORD_FPS 会让
+            # 回放按 24fps 加速播完，看起来"一段 7 秒的动作两下就过去"，与实际不符
+            "fps": round(self.frame_count / self.duration, 2) if self.duration > 0.2 else RECORD_FPS,
+            "target_fps": RECORD_FPS,
             "frames_url": f"/media/sessions/{self.id}/frames/",
             "thumbnail_url": f"/media/sessions/{self.id}/frames/00001.jpg",
             "masks_url": f"/media/sessions/{self.id}/masks.bin",

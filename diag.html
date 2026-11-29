@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>DanceMate 浏览器性能自检</title>
+<style>
+  body { margin: 0; padding: 32px; font: 14px/1.7 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #0f1115; color: #e6e8ee; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 24px; color: #8b93a7; }
+  button { font: inherit; padding: 10px 22px; border-radius: 10px; border: 0; cursor: pointer;
+           background: #2f7cf6; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  table { border-collapse: collapse; margin-top: 20px; width: 100%; max-width: 820px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #232733; }
+  th { color: #8b93a7; font-weight: 500; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .good { color: #37d39a; }
+  .bad { color: #ff6b81; }
+  .warn { color: #ffc857; }
+  #log { margin-top: 18px; color: #8b93a7; white-space: pre-wrap; }
+  video { position: fixed; right: 12px; bottom: 12px; width: 160px; border-radius: 8px; opacity: .25; }
+</style>
+</head>
+<body>
+<h1>浏览器性能自检</h1>
+<p class="sub">点一下按钮，结果自动上报到服务端（/api/perf 的 diag 字段）。约 6 秒。</p>
+<button id="run">开始自检</button>
+<video id="cam" playsinline muted></video>
+<div id="log"></div>
+<table id="out"></table>
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (msg) => { $('log').textContent = msg; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function quantile(sorted, q) {
+  if (!sorted.length) return 0;
+  const i = Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))));
+  return sorted[i];
+}
+const stat = (values) => {
+  const s = [...values].sort((a, b) => a - b);
+  return {
+    n: s.length,
+    p50: +quantile(s, 0.5).toFixed(2),
+    p95: +quantile(s, 0.95).toFixed(2),
+    max: +s[s.length - 1].toFixed(2),
+  };
+};
+
+/** 空闲状态下的 rAF 帧率：反映浏览器合成器是否健康 */
+function measureRafFps(ms = 1500) {
+  return new Promise((resolve) => {
+    const stamps = [];
+    const t0 = performance.now();
+    const tick = (t) => {
+      stamps.push(t);
+      if (t - t0 < ms) requestAnimationFrame(tick);
+      else {
+        const gaps = [];
+        for (let i = 1; i < stamps.length; i += 1) gaps.push(stamps[i] - stamps[i - 1]);
+        resolve({ frames: stamps.length, ...stat(gaps), fps: +((stamps.length - 1) / ((stamps[stamps.length - 1] - stamps[0]) / 1000)).toFixed(1) });
+      }
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+/** 纯 canvas 读回成本：480 长边的 drawImage + toBlob（和实时链路同一套参数） */
+async function measureEncode(source, sw, sh, rounds = 15) {
+  const long = 480;
+  const scale = Math.min(1, long / Math.max(sw, sh));
+  const c = document.createElement('canvas');
+  c.width = Math.max(2, Math.round(sw * scale));
+  c.height = Math.max(2, Math.round(sh * scale));
+  const ctx = c.getContext('2d', { alpha: false });
+  const draw = [];
+  const enc = [];
+  for (let i = 0; i < rounds; i += 1) {
+    const d0 = performance.now();
+    ctx.drawImage(source, 0, 0, c.width, c.height);
+    draw.push(performance.now() - d0);
+    const e0 = performance.now();
+    await new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.55));
+    enc.push(performance.now() - e0);
+    await sleep(20);
+  }
+  return { size: `${c.width}x${c.height}`, draw: stat(draw), encode: stat(enc) };
+}
+
+function glInfo() {
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return { renderer: 'no-webgl', vendor: '' };
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    return {
+      renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+      vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : '',
+    };
+  } catch (e) {
+    return { renderer: 'error:' + e.message, vendor: '' };
+  }
+}
+
+function show(env, raf, synth, cam) {
+  const rows = [
+    ['WebGL 渲染器', env.gl.renderer || '-', ''],
+    ['逻辑核心 / DPR', `${env.cores} / ${env.dpr}`, ''],
+    ['页面可见性', env.vis, env.vis === 'visible' ? 'good' : 'bad'],
+    ['空闲 rAF', `${raf.fps} fps（间隔 p50 ${raf.p50}ms / p95 ${raf.p95}ms）`,
+      raf.fps >= 50 ? 'good' : raf.fps >= 30 ? 'warn' : 'bad'],
+  ];
+  if (synth) {
+    rows.push(['合成画面 drawImage', `p50 ${synth.draw.p50}ms / p95 ${synth.draw.p95}ms`, synth.draw.p50 < 8 ? 'good' : 'warn']);
+    rows.push(['合成画面 JPEG 编码', `p50 ${synth.encode.p50}ms / p95 ${synth.encode.p95}ms（${synth.size}）`,
+      synth.encode.p50 < 40 ? 'good' : synth.encode.p50 < 120 ? 'warn' : 'bad']);
+  }
+  if (cam) {
+    rows.push(['摄像头 drawImage', `p50 ${cam.draw.p50}ms / p95 ${cam.draw.p95}ms`, cam.draw.p50 < 10 ? 'good' : 'warn']);
+    rows.push(['摄像头 JPEG 编码', `p50 ${cam.encode.p50}ms / p95 ${cam.encode.p95}ms（${cam.size}）`,
+      cam.encode.p50 < 40 ? 'good' : cam.encode.p50 < 120 ? 'warn' : 'bad']);
+  }
+  $('out').innerHTML = '<tr><th>项目</th><th>结果</th><th></th></tr>' +
+    rows.map(([k, v, cls]) => `<tr><td>${k}</td><td class="num ${cls}">${v}</td><td>${cls === 'bad' ? '异常' : cls === 'warn' ? '偏慢' : '正常'}</td></tr>`).join('');
+}
+
+$('run').onclick = async () => {
+  $('run').disabled = true;
+  const report = { at: new Date().toISOString() };
+  try {
+    log('1/4 采集浏览器环境…');
+    report.env = {
+      gl: glInfo(),
+      cores: navigator.hardwareConcurrency || 0,
+      dpr: window.devicePixelRatio,
+      vis: document.visibilityState,
+      ua: navigator.userAgent,
+      mem: navigator.deviceMemory || null,
+    };
+
+    log('2/4 测空闲 rAF…');
+    report.raf = await measureRafFps(1500);
+
+    log('3/4 测合成画面的抓帧+编码…');
+    const src = document.createElement('canvas');
+    src.width = 832;
+    src.height = 544;
+    const sctx = src.getContext('2d');
+    const img = sctx.createImageData(832, 544);
+    for (let i = 0; i < img.data.length; i += 4) {
+      img.data[i] = (i * 7) & 255;
+      img.data[i + 1] = (i * 13) & 255;
+      img.data[i + 2] = (i * 29) & 255;
+      img.data[i + 3] = 255;
+    }
+    sctx.putImageData(img, 0, 0);
+    report.synth = await measureEncode(src, 832, 544, 15);
+
+    log('4/4 开摄像头测真实抓帧+编码…');
+    let cam = null;
+    try {
+      cam = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 } },
+        audio: false,
+      });
+      $('cam').srcObject = cam;
+      await new Promise((r) => ($('cam').onloadedmetadata = r));
+      await $('cam').play();
+      await sleep(400);
+      const s = $('cam');
+      report.cam = await measureEncode(s, s.videoWidth, s.videoHeight, 15);
+      report.cam.settings = cam.getVideoTracks()[0].getSettings();
+    } catch (e) {
+      report.cam = { error: e.message };
+    } finally {
+      if (cam) cam.getTracks().forEach((t) => t.stop());
+    }
+
+    show(report.env, report.raf, report.synth, report.cam && !report.cam.error ? report.cam : null);
+    log('上报中…');
+    const res = await fetch('/api/diag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(report),
+    });
+    log(res.ok ? '已上报，可以去看 http://127.0.0.1:8000/api/perf 的 diag 字段。' : '上报失败：' + res.status);
+  } catch (e) {
+    log('自检出错：' + (e && e.message));
+  } finally {
+    $('run').disabled = false;
+  }
+};
+</script>
+</body>
+</html>

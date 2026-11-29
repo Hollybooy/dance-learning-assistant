@@ -24,7 +24,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..config import TTS_VOICE
+from ..config import TTS_CPU_THREADS, TTS_VOICE
 from .model_store import ensure_kokoro_models, kokoro_models_ready
 
 logger = logging.getLogger("dancemate.tts")
@@ -67,9 +67,15 @@ class KokoroTTS:
             from misaki import zh
 
             # 这个模型在 DirectML 上会直接抛 UnicodeDecodeError（EP 内部报错解码失败），
-            # 固定 CPU：82M 模型 RTF≈0.6，且姿态推理已经走 MediaPipe，不抢同一条链路。
+            # 固定 CPU：82M 模型 RTF≈0.6，且姿态推理已经走 GPU/DirectML，不抢同一条链路。
+            session_options = ort.SessionOptions()
+            # 合成一次只要几百毫秒，限制线程数，避免和实时推理抢满 4 核
+            session_options.intra_op_num_threads = TTS_CPU_THREADS
+            session_options.inter_op_num_threads = 1
             session = ort.InferenceSession(
-                str(model_path), providers=["CPUExecutionProvider"]
+                str(model_path),
+                sess_options=session_options,
+                providers=["CPUExecutionProvider"],
             )
             self._kokoro = Kokoro.from_session(session, str(voices_path))
             if self.voice not in self._kokoro.get_voices():

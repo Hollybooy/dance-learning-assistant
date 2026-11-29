@@ -29,7 +29,7 @@ class MPPose:
         self.model.setPreferableBackend(self.backend_id)
         self.model.setPreferableTarget(self.target_id)
 
-    def _preprocess(self, image, person):
+    def _preprocess(self, image, person, enlarge=None):
         '''
         Rotate input for inference.
         Parameters:
@@ -54,7 +54,8 @@ class MPPose:
         # enlarge to make sure full body can be cover
         center_bbox = np.sum(full_bbox, axis=0) / 2
         wh_bbox = full_bbox[1] - full_bbox[0]
-        new_half_size = wh_bbox * self.PERSON_BOX_PRE_ENLARGE_FACTOR / 2
+        factor = self.PERSON_BOX_PRE_ENLARGE_FACTOR if enlarge is None else float(enlarge)
+        new_half_size = wh_bbox * factor / 2
         full_bbox = np.array([
             center_bbox - new_half_size,
             center_bbox + new_half_size], np.int32)
@@ -87,10 +88,12 @@ class MPPose:
         blob = blob / 255. # [0, 1]
         return blob[np.newaxis, :, :, :], rotated_person_bbox, angle, rotation_matrix, pad_bias
 
-    def infer(self, image, person):
+    def infer(self, image, person, enlarge=None):
         h, w, _ = image.shape
         # Preprocess
-        input_blob, rotated_person_bbox, angle, rotation_matrix, pad_bias = self._preprocess(image, person)
+        input_blob, rotated_person_bbox, angle, rotation_matrix, pad_bias = self._preprocess(
+            image, person, enlarge
+        )
 
         # Forward
         self.model.setInput(input_blob)

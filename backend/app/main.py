@@ -20,10 +20,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .api import sessions, videos, voice, ws_practice
-from .config import DATA_DIR, FRONTEND_DIR, TTS_BACKEND, ensure_dirs
+from .config import (
+    DATA_DIR,
+    FRONTEND_DIR,
+    POSE_SMOOTH,
+    TTS_BACKEND,
+    TTS_CPU_THREADS,
+    VOICE_CPU_THREADS,
+    VOICE_ENABLED,
+    WHISPER_MODEL,
+    ensure_dirs,
+)
 from .services.pose_engine import live_pose_engine
 from .services.tts import tts
 from .services.voice_assistant import voice_assistant
+
+logger = logging.getLogger("dancemate.main")
+
+# /diag.html 上报的浏览器自检结果（只在内存里保留最近一次，用于对照 /api/perf）
+_DIAG: dict = {}
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -34,6 +49,8 @@ def _warmup_pose_engine() -> None:
     """提前加载模型并跑一帧，避免用户第一帧等 2 秒以上。"""
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     live_pose_engine.estimate_sync_with_mask(frame)
+    # 预热帧含着色器编译（DirectML 首次可达数百毫秒），别让它污染 /api/perf 的平均耗时
+    live_pose_engine.reset_perf()
 
 
 @asynccontextmanager
@@ -70,7 +87,52 @@ app.include_router(ws_practice.router)
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "service": "dancemate"}
+    return {"status": "ok", "service": "dancemate", "pose": live_pose_engine.info()}
+
+
+@app.post("/api/diag")
+async def diag_report(payload: dict):
+    """接收 /diag.html 的浏览器自检结果（抓帧/编码/rAF 实测）。
+
+    服务端指标看不出"慢在浏览器还是慢在模型"，这份数据能直接对上：
+    encode p50 若是几十毫秒 → 模型/链路问题；若是几百毫秒以上 → 浏览器侧读回或渲染被拖住。
+    """
+    global _DIAG
+    _DIAG = payload
+    logger.info(
+        "浏览器自检：rAF=%s fps，编码 p50=%sms",
+        payload.get("raf", {}).get("fps"),
+        (payload.get("cam") or payload.get("synth") or {}).get("encode", {}).get("p50"),
+    )
+    return {"ok": True}
+
+
+@app.get("/api/perf")
+async def perf():
+    """性能自检：姿态推理实际跑在哪块 GPU、语音链路是否都在 CPU。
+
+    排查「为什么还是慢」时先看这里：device 应显示独立显卡（如 GTX 1650 Ti），
+    providers 里应有 DmlExecutionProvider；落到 CPU 说明驱动/包版本有问题。
+    """
+    return {
+        "pose": live_pose_engine.info(),
+        # 前端是否真的在推帧、推得多快（骨架慢时先看这里，分清"没推帧"还是"推了但慢"）
+        "live": ws_practice.link_stats(),
+        "smoothing": POSE_SMOOTH,
+        # /diag.html 上报的浏览器自检（最近一次）
+        "diag": _DIAG,
+        "voice": {
+            "enabled": bool(VOICE_ENABLED),
+            "device": "cpu",
+            "whisper": WHISPER_MODEL,
+            "cpu_threads": VOICE_CPU_THREADS,
+        },
+        "tts": {
+            "backend": TTS_BACKEND,
+            "device": "cpu",
+            "cpu_threads": TTS_CPU_THREADS,
+        },
+    }
 
 
 # 练习帧、缩略图等静态资源

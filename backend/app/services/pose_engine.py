@@ -20,10 +20,16 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
-from ..config import ORT_PROVIDER, POSE_BACKEND, POSE_MODEL_COMPLEXITY, POSE_MODEL_VARIANT
+from ..config import ORT_PROVIDER, POSE_BACKEND, POSE_MODEL_COMPLEXITY, POSE_MODEL_VARIANT, POSE_SMOOTH
 from .model_store import ensure_pose_model
+from .perf_tuning import boost_current_thread
 
 logger = logging.getLogger("dancemate.pose")
+
+
+def _boost_worker_thread() -> None:
+    """推理线程创建时提权，避免被浏览器/音频线程抢占而产生长尾卡顿。"""
+    boost_current_thread(True)
 
 
 class PoseEngine:
@@ -48,7 +54,9 @@ class PoseEngine:
         self._impl: Optional[str] = None
         self._pose = None
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=name, initializer=_boost_worker_thread
+        )
         self._timestamp_ms = 0
 
     # ---------- 内部 ----------
@@ -137,7 +145,10 @@ class PoseEngine:
             landmarks = result.pose_landmarks.landmark if result.pose_landmarks else None
         else:
             image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
-            self._timestamp_ms += 33
+            # 时间戳必须来自真实单调时钟：原来写死「每帧 +33ms」，实际帧率不足 30 时
+            # Tasks API 会以为帧间隔恒定 33ms，跟踪平滑度被放大，动作看起来更拖。
+            now_ms = int(time.monotonic() * 1000.0)
+            self._timestamp_ms = now_ms if now_ms > self._timestamp_ms else self._timestamp_ms + 1
             result = pose.detect_for_video(image, self._timestamp_ms)
             landmarks = result.pose_landmarks[0] if result.pose_landmarks else None
         return landmarks, result
@@ -157,6 +168,19 @@ class PoseEngine:
         if not landmarks:
             return None, None
         return self._format_landmarks(landmarks), self._encode_mask(result)
+
+    def info(self) -> dict:
+        """给 /api/perf 的自检信息。"""
+        return {
+            "backend": "mediapipe",
+            "provider": "cpu",
+            "providers": ["CPUExecutionProvider"],
+            "device": "CPU",
+            "loaded": self._pose is not None,
+        }
+
+    def reset_perf(self) -> None:
+        """MediaPipe 这里没有耗时段，保留接口是为了和 ONNX 引擎统一调用。"""
 
     def estimate_jpeg_sync(self, data: bytes) -> Optional[List[List[float]]]:
         frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
@@ -258,24 +282,43 @@ class PoseStabilizer:
     - 丢帧补齐：短暂检测不到人（丢帧/遮挡）时沿用上一骨架，超过时限才置空。
     """
 
-    JUMP_THRESHOLD = 0.14   # 整帧跳变阈值（归一化坐标）
-    PER_JOINT_LIMIT = 0.45  # 单关节最大跳变（超过则钳制，写实快速摆臂也难超过）
-    MAX_HOLD_DRIFT = 1      # 连续漂移帧沿用上一帧的上限（2 帧 = 100ms 静止，肉眼看得出滞后）
-    HOLD_SECONDS = 0.5      # 丢帧补齐的最长时长
-    ALPHA_MIN = 0.68        # 静止时的平滑系数：25fps 下跟随滞后约 19ms（0.35 时约 90ms）
-    ALPHA_MAX = 0.95        # 快速动作时的平滑系数（越大越跟手）
-    HAND_ALPHA_CAP = 0.5    # 手部点平滑上限：手腕/手指噪声大，比其它关节多留一点平滑，
-                            # 但不能压到 0.22 那样明显拖手
     # 核心关节：头/肩/肘/腕/髋/膝/踝——漂移检测只看这些，
     # 避免大量低可见度或静止点稀释中位数信号
     CORE_JOINTS = (0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
     # 手部点：手腕 + 6 个手指关节（高频抖动源，单独加强平滑）
     HAND_JOINTS = frozenset((15, 16, 17, 18, 19, 20, 21, 22))
 
-    def __init__(self) -> None:
+    # 三档平滑强度（DANCEMATE_POSE_SMOOTH）：
+    #   light（默认）：漂移帧不沿用、静止 alpha 0.85，静止跟随滞后约 5ms，快速动作几乎零延迟
+    #   on（原默认） ：更稳，适合光线差、单人讲解场景，静止跟随滞后约 18ms
+    #   off          ：只做单点钳制与丢帧补齐，完全不插值，适合调试或追求极致跟手
+    _PRESETS = {
+        "light": dict(jump=0.18, joint=0.5, max_drift=0, alpha_min=0.85, alpha_max=0.97,
+                      hand=0.8, hold=0.5),
+        "on": dict(jump=0.14, joint=0.45, max_drift=1, alpha_min=0.68, alpha_max=0.95,
+                   hand=0.5, hold=0.6),
+        "off": dict(jump=float("inf"), joint=float("inf"), max_drift=0, alpha_min=1.0,
+                    alpha_max=1.0, hand=1.0, hold=0.4),
+    }
+
+    def __init__(self, mode: str = POSE_SMOOTH) -> None:
+        name = (mode or "light").strip().lower()
+        preset_name = name if name in self._PRESETS else "on"
+        preset = self._PRESETS[preset_name]
+        self.mode = preset_name
+        self.jump_threshold = preset["jump"]
+        self.per_joint_limit = preset["joint"]
+        self.max_hold_drift = preset["max_drift"]
+        self.alpha_min = preset["alpha_min"]
+        self.alpha_max = preset["alpha_max"]
+        self.hand_alpha_cap = preset["hand"]
+        self.hold_seconds = preset["hold"]
         self._prev: Optional[List[List[float]]] = None
         self._hold_until = 0.0
         self._drift_streak = 0
+        # 当前骨架是「补帧」时，记下首次丢人的时刻，供前端做淡出
+        self._lost_at = 0.0
+        self._stale_ms = 0.0
 
     @classmethod
     def _median_jump(cls, pose: List[List[float]], prev: List[List[float]]) -> float:
@@ -294,29 +337,49 @@ class PoseStabilizer:
         dists.sort()
         return dists[len(dists) // 2]
 
+    def filter_meta(
+        self, pose: Optional[List[List[float]]]
+    ) -> "tuple[Optional[List[List[float]]], float, int]":
+        """同 filter，额外返回 (补帧已持续毫秒, 补帧上限毫秒)。
+
+        前端据此把沿用的骨架渐隐：stale_ms=0 表示本帧是真的检测结果，
+        否则骨架正在「撑住」，越接近上限越透明，避免到点硬切消失。
+        """
+        filtered = self.filter(pose)
+        return filtered, self._stale_ms, int(self.hold_seconds * 1000)
+
     def filter(self, pose: Optional[List[List[float]]]) -> Optional[List[List[float]]]:
         now = time.perf_counter()
 
         # 没检测到人：短时间内补帧（沿用上一骨架），超时才承认丢失
         if not pose:
             if self._prev is not None and now < self._hold_until:
+                if not self._lost_at:
+                    self._lost_at = now
+                self._stale_ms = round((now - self._lost_at) * 1000.0, 1)
                 return self._prev
+            self._lost_at = 0.0
+            self._stale_ms = 0.0
             return None
+
+        # 真实结果回来了：补帧计时清零（漂移剔除属于平滑，不算丢帧，不淡出）
+        self._lost_at = 0.0
+        self._stale_ms = 0.0
 
         if self._prev is None:
             self._prev = [list(p) if p else None for p in pose]  # type: ignore[arg-type]
-            self._hold_until = now + self.HOLD_SECONDS
+            self._hold_until = now + self.hold_seconds
             return self._prev
 
         jump = self._median_jump(pose, self._prev)
-        if jump > self.JUMP_THRESHOLD and self._drift_streak < self.MAX_HOLD_DRIFT:
+        if jump > self.jump_threshold and self._drift_streak < self.max_hold_drift:
             # 异常漂移帧：剔除，沿用上一帧
             self._drift_streak += 1
             return self._prev
         self._drift_streak = 0
 
         # 自适应平滑：动得越快越跟手，动得越慢越稳
-        alpha = min(self.ALPHA_MAX, self.ALPHA_MIN + jump * 12.0)
+        alpha = min(self.alpha_max, self.alpha_min + jump * 12.0)
         out: List[List[float]] = []
         for i, (cur, old) in enumerate(zip(pose, self._prev)):
             if not cur:
@@ -326,12 +389,12 @@ class PoseStabilizer:
                 out.append(list(cur))
                 continue
             d = math.hypot(cur[0] - old[0], cur[1] - old[1])
-            if d > self.PER_JOINT_LIMIT and jump <= self.JUMP_THRESHOLD:
+            if d > self.per_joint_limit and jump <= self.jump_threshold:
                 # 个别关节瞬间飞出（误识别）：钳回上一帧位置，可见度取当前值
                 out.append([old[0], old[1], old[2], cur[3]])
                 continue
             # 手部点识别噪声大：无论快慢都压低平滑系数上限，抑制抽搐
-            alpha_j = min(alpha, self.HAND_ALPHA_CAP) if i in self.HAND_JOINTS else alpha
+            alpha_j = min(alpha, self.hand_alpha_cap) if i in self.HAND_JOINTS else alpha
             out.append(
                 [
                     round(old[0] + (cur[0] - old[0]) * alpha_j, 4),
@@ -341,5 +404,5 @@ class PoseStabilizer:
                 ]
             )
         self._prev = out
-        self._hold_until = now + self.HOLD_SECONDS
+        self._hold_until = now + self.hold_seconds
         return out

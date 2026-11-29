@@ -17,12 +17,21 @@ const CAPTURE_IDEAL_WIDTH = 640;
 const CAPTURE_IDEAL_HEIGHT = 480;
 // 发送前把长边压到 480：姿态模型输入只有 256x256，再大都是浪费
 const CAPTURE_LONG_SIDE = 480;
+// 软件渲染（见 app.js 的 LOW_GPU 检测）时上传图降到 384 长边：读回+编码的像素少一半，
+// 姿态模型输入本来就只有 256，精度几乎不受影响
+const CAPTURE_LONG_SIDE_LOW = 384;
 const JPEG_QUALITY = 0.55;
 const ACK_TIMEOUT_MS = 600;
 const RECONNECT_DELAY_MS = 800;
+// 帧率上限：硬件加速下向摄像头要 60fps（720p 多数能到，30fps 是「老监视器」习惯，
+// 跟练时手势细节全糊在一起）；软件渲染时只要 30fps——编不出来，多要给谁看都只是丢帧。
+const TARGET_FPS = window.__dmLowGpu ? 30 : 60;
 // 在途帧数：1 帧会被「编码 16ms + 往返 16ms」串行卡住（实测 17fps）；
 // 2 帧能把吞吐顶到 21~23fps，多余的帧由服务端丢帧回执吸收（skip 不耗推理）。
 const MAX_IN_FLIGHT = 2;
+// 编码是瓶颈时（encode > 25ms）才多挂一帧：让「编码」和「往返」重叠起来，
+// 否则加在途只是把队列堆长、延迟变高而没有吞吐收益。
+const MAX_IN_FLIGHT_BURST = 3;
 // 说明：不做固定间隔节流。抓帧本身要 15~20ms，再叠加间隔会把帧率压到 17fps 左右；
 // 反而让在途名额（2 帧）+ 服务端丢帧回执来控流，实测骨架刷新能到 20~25fps。
 
@@ -47,8 +56,20 @@ export class LivePoseStream {
     this._lastSendAt = 0;
     this._latestMask = null; // 最近解码的人物掩码 ImageBitmap
     this._canvas = document.createElement('canvas');
-    this._ctx = this._canvas.getContext('2d', { alpha: false });
+    // 软件渲染时把抓帧画布固定成 CPU 后端：原本每一帧都要把 GPU 纹理读回内存，
+    // 而 WARP 下这次读回会让 toBlob 排队到合成器空闲（实测 1 秒以上）。
+    // willReadFrequently 让 Skia 直接在内存里画，toBlob 立刻能编码。
+    this._ctx = this._canvas.getContext('2d', {
+      alpha: false,
+      willReadFrequently: Boolean(window.__dmLowGpu),
+    });
     this._loopRunning = false;
+    // 每 2 秒把浏览器侧的真实数字报给服务端（/api/perf 可查）：
+    // 骨架"慢"到底慢在采集、编码还是相机，光看服务端指标是分辨不出来的
+    this._statsTimer = null;
+    this._statsPrev = 0;
+    this._statsFrames = 0;
+    this._lastRtt = 0;
   }
 
   async start() {
@@ -72,10 +93,12 @@ export class LivePoseStream {
       this._loopRunning = true;
       this._loop();
     }
+    this._startStats();
   }
 
   stop() {
     this.running = false;
+    this._stopStats();
     this._resetSlots();
     this._closeSocket();
     if (this.stream) {
@@ -114,7 +137,7 @@ export class LivePoseStream {
               deviceId: { exact: device.deviceId },
               width: { ideal: CAPTURE_IDEAL_WIDTH },
               height: { ideal: CAPTURE_IDEAL_HEIGHT },
-              frameRate: { ideal: 30, max: 30 },
+              frameRate: { ideal: TARGET_FPS },
             },
             audio: false,
           });
@@ -132,7 +155,7 @@ export class LivePoseStream {
         video: {
           width: { ideal: CAPTURE_IDEAL_WIDTH },
           height: { ideal: CAPTURE_IDEAL_HEIGHT },
-          frameRate: { ideal: 30, max: 30 },
+          frameRate: { ideal: TARGET_FPS },
         },
         audio: false,
       });
@@ -150,7 +173,12 @@ export class LivePoseStream {
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
-    ws.onopen = () => this.onStatus?.('实时骨架已连接');
+    ws.onopen = () => {
+      // 新连接从零开始：丢掉上一次连接遗留的在途名额与发送时刻，避免断线重连后
+      // 采集循环永远卡在 _acquireSlot 上（表现为连接正常但一帧都不发）
+      this._resetSlots();
+      this.onStatus?.('实时骨架已连接');
+    };
 
     ws.onmessage = (event) => {
       let message;
@@ -164,6 +192,8 @@ export class LivePoseStream {
 
     ws.onclose = () => {
       if (!this.running) return;
+      // 服务端没了就永远不会回包，在途名额必须在这里复位，否则重连后采集循环死锁
+      this._resetSlots();
       this.onStatus?.('连接断开，重连中…');
       setTimeout(() => {
         if (this.running) this._connect();
@@ -203,6 +233,7 @@ export class LivePoseStream {
   _handle(message) {
     if (message.type === 'pose') {
       const rtt = this._takeRtt();
+      this._lastRtt = rtt;
       // 掩码异步解码：骨架先走不阻塞显示，位图就位后下一帧起用于绘制阴影
       if (message.mask) {
         const binary = atob(message.mask);
@@ -223,6 +254,14 @@ export class LivePoseStream {
         stages: message.stages ?? null,
         rtt,
         dropped: message.dropped ?? 0,
+        // 服务端丢帧补齐：这一帧的骨架是沿用的上一帧，heldMs 已沿用多久
+        stale: Boolean(message.stale),
+        heldMs: message.held_ms ?? 0,
+        holdMs: message.hold_ms ?? 0,
+        // 分段耗时：编码（toBlob）与「抓帧→回显」总时长，用来定位延迟到底花在哪
+        encodeMs: this._encodeMs ?? 0,
+        frameAgeMs: this._lastGrabAt ? performance.now() - this._lastGrabAt : 0,
+        cameraMs: this._cameraMs ?? 0,
       });
       this._releaseSlot();
     } else if (message.type === 'skip') {
@@ -245,7 +284,8 @@ export class LivePoseStream {
 
   /** 占用一个在途名额；满员时等待回包释放 */
   _acquireSlot() {
-    if (this._inFlight < MAX_IN_FLIGHT) {
+    const limit = this._maxInFlight || MAX_IN_FLIGHT;
+    if (this._inFlight < limit) {
       this._inFlight += 1;
       return Promise.resolve();
     }
@@ -268,6 +308,72 @@ export class LivePoseStream {
     this._sendTimes.length = 0; // 丢弃失配的发送时刻，否则 RTT 会一直错位
     const waiters = this._slotWaiters.splice(0);
     waiters.forEach((resolve) => resolve());
+  }
+
+  /** 每 2 秒上报一次浏览器侧指标，服务端 /api/perf 可查，不用再手动看面板 */
+  _startStats() {
+    if (this._statsTimer) return;
+    this._statsPrev = performance.now();
+    this._statsFrames = 0;
+    this._longPrev = (window.__dmDiag && window.__dmDiag.longMs) || 0;
+    this._statsTimer = setInterval(() => {
+      const now = performance.now();
+      // 看门狗：回包迟迟不来（服务端卡死/半开连接）时主动复位在途名额。
+      // 放在定时器里而不是采集循环顶部——循环一旦阻塞在 _acquireSlot 就再也走不到顶部
+      if (this._inFlight > 0 && now - this._lastSendAt > ACK_TIMEOUT_MS + 400) {
+        this._resetSlots();
+      }
+      const seconds = (now - this._statsPrev) / 1000;
+      const captureFps = seconds > 0 ? this._statsFrames / seconds : 0;
+      this._statsPrev = now;
+      this._statsFrames = 0;
+      // 主线程开销：叠加层绘制耗时 / rAF 帧率 / 这 2 秒里的长任务总时长。
+      // 这三项高说明是「画骨架」把主线程占满，连带着抓帧编码也被拖慢
+      const diag = window.__dmDiag || {};
+      const longNow = diag.longMs || 0;
+      const longDelta = longNow - (this._longPrev || 0);
+      this._longPrev = longNow;
+      // 在途帧数自适应：编码慢就把管线填满（编码与往返重叠），延迟抬头就收回 2 帧保跟手
+      const rtt = this._lastRtt || 0;
+      if ((this._encodeMs || 0) > 25 && rtt > 0 && rtt < 120) this._maxInFlight = MAX_IN_FLIGHT_BURST;
+      else if (rtt > 150) this._maxInFlight = MAX_IN_FLIGHT;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      try {
+        this.ws.send(
+          JSON.stringify({
+            type: 'client_stats',
+            capture_fps: Number(captureFps.toFixed(1)),
+            target_fps: TARGET_FPS,
+            in_flight: this._inFlight,
+            max_in_flight: this._maxInFlight || MAX_IN_FLIGHT,
+            raf_fps: Number((diag.rafFps || 0).toFixed(1)),
+            overlay_ms: Number((diag.drawMs || 0).toFixed(1)),
+            long_ms: Number(longDelta.toFixed(0)),
+            // 标签页可见性：后台/被遮挡时浏览器会把定时器与 toBlob 回调限流到 ~1 次/秒，
+            // 采集帧率会假性崩塌，和「模型慢」不是一回事
+            vis: document.visibilityState,
+            low_gpu: Boolean(window.__dmLowGpu),
+            wait_ms: Number((this._waitMs || 0).toFixed(1)),
+            draw_ms: Number((this._drawMs || 0).toFixed(1)),
+            encode_ms: Number((this._encodeMs || 0).toFixed(1)),
+            // 抓帧时刻到现在：含编码 + 发送 + 服务端 + 回包 + 浏览器解析
+            frame_age_ms: this._lastGrabAt ? Number((now - this._lastGrabAt).toFixed(1)) : null,
+            camera_ms: this._cameraMs ? Number(this._cameraMs.toFixed(1)) : null,
+            rtt_ms: Number((this._lastRtt || 0).toFixed(1)),
+            skipped: this.skipped || 0,
+          })
+        );
+      } catch {
+        /* 连接刚断，忽略 */
+      }
+    }, 2000);
+  }
+
+  _stopStats() {
+    if (this._statsTimer) {
+      clearInterval(this._statsTimer);
+      this._statsTimer = null;
+    }
   }
 
   async _loop() {
@@ -311,15 +417,78 @@ export class LivePoseStream {
     }
   }
 
-  _grab() {
+  /**
+   * 等「下一帧真实画面」再抓图。
+   * 以前直接用 drawImage 抓，摄像头 30fps 而循环跑得更快时会重复抓同一帧：
+   * 既浪费带宽，也让 RTT 与延迟统计偏小、掩盖真实问题。
+   * 不支持 requestVideoFrameCallback 的浏览器退回 ~33ms 定时。
+   */
+  _waitVideoFrame(timeoutMs = 90) {
+    const started = performance.now();
+    return new Promise((resolve) => {
+      let settled = false;
+      let viaCallback = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        // 回调没来（隐藏/离屏 video 在部分浏览器不派发帧回调）就永久降级成定时兜底，
+        // 否则每一帧都要空等超时，反而把采集帧率拖死
+        if (!viaCallback) this._rvfcUsable = false;
+        this._waitMs = performance.now() - started;
+        resolve();
+      };
+      // 视频暂停/已结束说明等不到新画面，直接抓当前帧，别白等
+      if (this.video.paused || this.video.ended) {
+        this._waitMs = 0;
+        resolve();
+        return;
+      }
+      const timer = setTimeout(finish, timeoutMs);
+      if (typeof this.video.requestVideoFrameCallback === 'function' && this._rvfcUsable !== false) {
+        this.video.requestVideoFrameCallback((_now, meta) => {
+          viaCallback = true;
+          this._rvfcUsable = true;
+          const capture = Number(meta?.captureTime);
+          if (capture > 0) {
+            const lag = performance.now() - capture;
+            // captureTime 与 performance.now() 同源时才是有效测量，个别平台恒为 0
+            if (lag > 0 && lag < 1000) this._cameraMs = lag;
+          }
+          finish();
+        });
+      } else {
+        setTimeout(finish, 33);
+      }
+    });
+  }
+
+  async _grab() {
     const video = this.video;
     const vw = video.videoWidth;
     const vh = video.videoHeight;
-    if (!vw || !vh) return Promise.resolve(null);
+    if (!vw || !vh) return null;
 
-    // 保持整幅画面（不裁切）：长边压到 480，短边按摄像头比例算。
+    // 只在「当前这帧已经抓过」时才等下一帧。抓帧循环本身比摄像头慢（实测约 60ms/帧）时，
+    // currentTime 必然已经前进，再等一帧纯属白等 30~40ms，这就是骨架慢半拍的来源之一。
+    const shownAt = video.currentTime;
+    if (!this._noWaitFrame && shownAt === this._lastVideoTime) {
+      await this._waitVideoFrame(25);
+      if (video.currentTime === shownAt) {
+        this._dupStreak = (this._dupStreak || 0) + 1;
+        // 少数设备 currentTime 不随画面前进，连续抓到同一帧就彻底放弃等待
+        if (this._dupStreak >= 3) this._noWaitFrame = true;
+      } else {
+        this._dupStreak = 0;
+      }
+    }
+    this._lastVideoTime = video.currentTime;
+    if (!this.running || video.readyState < 2) return null;
+
+    // 保持整幅画面（不裁切）：长边压到 480（软件渲染 384），短边按摄像头比例算。
     // 这样归一化坐标 == 视频坐标，前端 fitRect 映射时骨架不会横向拉伸。
-    const scale = Math.min(1, CAPTURE_LONG_SIDE / Math.max(vw, vh));
+    const longSide = window.__dmLowGpu ? CAPTURE_LONG_SIDE_LOW : CAPTURE_LONG_SIDE;
+    const scale = Math.min(1, longSide / Math.max(vw, vh));
     const cw = Math.max(2, Math.round(vw * scale));
     const ch = Math.max(2, Math.round(vh * scale));
     if (this._canvas.width !== cw || this._canvas.height !== ch) {
@@ -327,11 +496,18 @@ export class LivePoseStream {
       this._canvas.height = ch;
     }
 
+    const drawStart = performance.now();
     this._ctx.drawImage(video, 0, 0, cw, ch);
+    this._drawMs = performance.now() - drawStart;
+    this._lastGrabAt = performance.now();
 
-    return new Promise((resolve) => {
-      this._canvas.toBlob((blob) => resolve(blob), 'image/jpeg', JPEG_QUALITY);
+    const encodeStart = performance.now();
+    const blob = await new Promise((resolve) => {
+      this._canvas.toBlob((b) => resolve(b), 'image/jpeg', JPEG_QUALITY);
     });
+    this._encodeMs = performance.now() - encodeStart;
+    this._statsFrames += 1;
+    return blob;
   }
 
   sendRecordStart(meta) {

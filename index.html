@@ -356,45 +356,59 @@
 
           <!-- 操作框属于整个舞台，而非左侧教学窗格 -->
           <div class="stage__dock" id="stage-dock">
-            <div class="timeline" id="teach-progress" role="slider" tabindex="0"
-                 aria-label="当前片段进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-              <div class="timeline__fill" id="teach-progress-fill"></div>
-              <span class="timeline__dot" id="teach-progress-dot"></span>
+            <!-- 细进度条 + 两侧时间：只占一行，压在画面下沿，尽量不挡动作 -->
+            <div class="dock-progress">
+              <span class="dock-clock" id="seg-time">00:00 / 00:07</span>
+              <div class="timeline" id="teach-progress" role="slider" tabindex="0"
+                   aria-label="当前片段进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="timeline__fill" id="teach-progress-fill"></div>
+                <span class="timeline__dot" id="teach-progress-dot"></span>
+              </div>
+              <span class="dock-seg" id="seg-indicator">-- / --</span>
             </div>
 
             <div class="dock-row">
               <button class="circle-btn" id="teach-play-toggle" type="button" aria-label="播放或暂停">❚❚</button>
-              <span class="dock-time" id="seg-time">00:00 / 00:07</span>
-              <span class="dock-seg" id="seg-indicator">-- / --</span>
+              <button class="chip dock-chip" id="dock-films" type="button"
+                      aria-expanded="false" aria-controls="learn-carousel">片段</button>
+              <button class="chip dock-chip" id="dock-more" type="button"
+                      aria-expanded="false" aria-controls="dock-pop">
+                <svg class="dock-chip__icon"><use href="#i-spark"/></svg>设置
+              </button>
 
-              <label class="dock-field">倍速
-                <select class="mini-select" id="speed-select" title="教学视频播放速度">
-                  <option value="0.75">0.75x</option>
-                  <option value="0.9">0.9x</option>
-                  <option value="1" selected>1.0x</option>
-                  <option value="1.25">1.25x</option>
-                  <option value="1.5">1.5x</option>
-                </select>
-              </label>
-
-              <button class="chip is-on" id="skeleton-toggle" type="button">骨架</button>
-              <button class="chip is-on" id="shadow-toggle" type="button">阴影</button>
-              <button class="chip is-on" id="autoplay-toggle" type="button"
-                      title="本段播完后自动进入下一段，点击改成手动">自动播放</button>
-              <button class="chip is-on" id="voice-toggle" type="button">语音</button>
-              <label class="chip-check"><input type="checkbox" id="compare-toggle" checked /><span>对比轮廓</span></label>
-
-              <label class="dock-field">倒计时
-                <select class="mini-select" id="countdown-select" title="开始录制前的准备时间">
-                  <option value="0">不等待</option>
-                  <option value="3" selected>3 秒</option>
-                  <option value="5">5 秒</option>
-                  <option value="10">10 秒</option>
-                </select>
-              </label>
+              <!-- 次要开关收进弹层，默认不占画面 -->
+              <div class="dock-pop" id="dock-pop" hidden>
+                <div class="dock-pop__row">
+                  <label class="dock-field">倍速
+                    <select class="mini-select" id="speed-select" title="教学视频播放速度">
+                      <option value="0.75">0.75x</option>
+                      <option value="0.9">0.9x</option>
+                      <option value="1" selected>1.0x</option>
+                      <option value="1.25">1.25x</option>
+                      <option value="1.5">1.5x</option>
+                    </select>
+                  </label>
+                  <label class="dock-field">倒计时
+                    <select class="mini-select" id="countdown-select" title="开始录制前的准备时间">
+                      <option value="0">不等待</option>
+                      <option value="3" selected>3 秒</option>
+                      <option value="5">5 秒</option>
+                      <option value="10">10 秒</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="dock-pop__chips">
+                  <button class="chip is-on" id="skeleton-toggle" type="button">骨架</button>
+                  <button class="chip is-on" id="shadow-toggle" type="button">阴影</button>
+                  <button class="chip is-on" id="autoplay-toggle" type="button"
+                          title="本段播完后自动进入下一段，点击改成手动">自动播放</button>
+                  <button class="chip is-on" id="voice-toggle" type="button">语音</button>
+                  <label class="chip-check"><input type="checkbox" id="compare-toggle" checked /><span>对比轮廓</span></label>
+                </div>
+              </div>
             </div>
 
-            <div class="filmstrip" id="learn-carousel">
+            <div class="filmstrip" id="learn-carousel" hidden>
               <button class="filmstrip__nav" type="button" data-dir="-1" aria-label="向左">
                 <svg><use href="#i-left"/></svg>
               </button>
@@ -682,6 +696,7 @@
   <span id="perf-teach">教学 -- fps</span>
   <span id="perf-live">接收 -- fps · 推理 --ms</span>
   <span id="perf-stage">解码 -- · 骨架 -- · 掩码 -- ms</span>
+  <span id="perf-hud-note">抓帧→回显 --ms · 相机 --ms</span>
   <span id="perf-drop">丢帧 --/s</span>
   <span id="perf-replay">回放 -- fps</span>
 </div>

@@ -3292,3 +3292,202 @@ body.is-home .home-dock { display: block; }
   .detail__actions { grid-template-columns: 1fr; }
 }
 
+
+/* ------------------------------------------------- 软件渲染降级（无显卡加速） */
+
+/*
+ * 这台机器的 Edge 落到 ANGLE + "Microsoft Basic Render Driver"（WARP 软件光栅化）时，
+ * 练习页有 9 层 backdrop-filter 盖在正在播放的视频上：每一帧都要在 CPU 上对下层
+ * 重新做一次全区域高斯模糊（.stage__dock 还是 blur(18px) 的全宽底栏）。实测 rAF 从
+ * 60fps 掉到 12fps，连摄像头抓帧的 toBlob 都被拖到 1 秒，录出来的视频只有 1fps。
+ *
+ * 检测到软件渲染（html.is-lowgpu，由 app.js 用 WebGL renderer 字符串判断）就把这些
+ * 模糊全部关掉，只保留原来的半透明底色——观感差别很小，但每帧省掉 9 次全屏卷积。
+ */
+html.is-lowgpu .overlap-badge,
+html.is-lowgpu .coach-tip,
+html.is-lowgpu .glass-btn,
+html.is-lowgpu .stage__title,
+html.is-lowgpu .latency,
+html.is-lowgpu .perf-hud,
+html.is-lowgpu .stage__arrow,
+html.is-lowgpu .countdown,
+html.is-lowgpu .stage__dock,
+html.is-lowgpu .island,
+html.is-lowgpu .vcard__tag,
+html.is-lowgpu .class-rail,
+html.is-lowgpu .search-pill--flat,
+html.is-lowgpu .detail__badge,
+html.is-lowgpu .replay__seg-tag,
+html.is-lowgpu .replay-status,
+html.is-lowgpu .replay__mode,
+html.is-lowgpu .replay-cam__tag,
+html.is-lowgpu .replay-cam__note,
+html.is-lowgpu .replay__dock,
+html.is-lowgpu .arc__footer,
+html.is-lowgpu .rail-scrim,
+html.is-lowgpu .modal::backdrop {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* 没有模糊兜底，半透明底色要更实一点才保证文字可读 */
+html.is-lowgpu .stage__dock { background: rgba(9, 14, 12, 0.82); }
+html.is-lowgpu .island { background: rgba(9, 14, 12, 0.78); }
+html.is-lowgpu .overlap-badge,
+html.is-lowgpu .coach-tip { background: rgba(9, 14, 12, 0.8); }
+/* ==========================================================================
+   跟练页控制条：压成一行贴底，把画面让出来
+   原来跑三段（细进度条 + 一整排开关 + 片段缩略图）叠在画面下沿，1366×768 的
+   笔记本上差不多吃掉下三分之一，跟练时动作全被盖住。现在只留
+   「细进度 + 播放 / 片段 / 设置」一行，其余开关收进向上弹出的设置层，
+   平时在画面最底部还留一条 2px 进度线，控制条自动收起时也能看到进度。
+   ========================================================================== */
+
+.stage__dock {
+  bottom: 62px;
+  width: min(720px, calc(100% - 32px));
+  gap: 7px;
+  padding: 8px 12px 9px;
+  border-radius: 16px;
+  background: rgba(10, 16, 13, 0.78);
+  backdrop-filter: blur(14px) saturate(130%);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42);
+}
+
+.dock-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.stage__dock .timeline {
+  flex: 1;
+  min-width: 0;
+  height: 5px;
+}
+.stage__dock .timeline__dot {
+  width: 11px;
+  height: 11px;
+  border-width: 2px;
+  opacity: 0.9;
+}
+.dock-clock {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.7);
+}
+.stage__dock .dock-seg {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  font-size: 10px;
+}
+
+.stage__dock .dock-row {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+.stage__dock .circle-btn {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+}
+.stage__dock .dock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.dock-chip__icon {
+  width: 12px;
+  height: 12px;
+}
+#dock-films { margin-left: auto; }
+#dock-more { margin-left: 0; }
+
+/* 设置弹层：往上展开，不挤压画面、也不加高控制条 */
+.dock-pop {
+  position: absolute;
+  right: 2px;
+  bottom: calc(100% + 10px);
+  z-index: 9;
+  display: grid;
+  gap: 10px;
+  width: min(430px, calc(100vw - 32px));
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(12, 19, 16, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(16px) saturate(130%);
+}
+.dock-pop[hidden] { display: none; }
+.dock-pop__row {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.dock-pop__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 片段缩略图默认收起，点了「片段」才展开 */
+.stage__dock .filmstrip {
+  display: none;
+  margin-top: 2px;
+}
+.stage__dock.is-films .filmstrip {
+  display: flex;
+}
+.stage__dock .filmstrip[hidden] { display: none; }
+
+/* 控制条收起时，画面最下沿留一条 2px 进度线（--seg-progress 由 JS 更新） */
+.stage__media::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  z-index: 3;
+  pointer-events: none;
+  background: linear-gradient(90deg, #7cf0b0, #2ec27e);
+  transform: scaleX(var(--seg-progress, 0));
+  transform-origin: left center;
+  opacity: 0.5;
+  transition: transform 0.12s linear;
+}
+
+@media (max-width: 900px) {
+  .stage__dock {
+    bottom: 58px;
+    width: calc(100% - 20px);
+  }
+}
+
+@media (max-width: 560px) {
+  .stage__dock {
+    bottom: 56px;
+    width: calc(100% - 12px);
+    padding: 7px 10px 8px;
+  }
+  .stage__dock .dock-row { gap: 6px; }
+  .stage__dock .dock-chip { padding: 5px 10px; }
+  .dock-clock { font-size: 10px; }
+  .dock-pop { width: calc(100vw - 20px); }
+}
+
+html.is-lowgpu .stage__dock {
+  background: rgba(9, 14, 12, 0.86);
+  backdrop-filter: none;
+}
+html.is-lowgpu .dock-pop {
+  background: rgba(9, 14, 12, 0.96);
+  backdrop-filter: none;
+}

@@ -8,7 +8,10 @@
         {"type":"ping"}
     服务端 → 客户端
         {"type":"ready","record_fps":12,"server_ms":..}
-        {"type":"pose","pose":[[x,y,z,v],..]|null,"mask":"<灰度PNG base64>|null","server_ms":..,"stages":{"decode_ms":..,"infer_ms":..,"mask_ms":..},"dropped":n,"ts":..}
+        {"type":"pose","pose":[[x,y,z,v],..]|null,"mask":"<灰度PNG base64>|null","server_ms":..,"stages":{"decode_ms":..,"infer_ms":..,"mask_ms":..},"dropped":n,
+         "stale":bool,"held_ms":..,"hold_ms":..,"ts":..}
+        stale=true 表示本帧没检测到人、骨架是沿用的上一帧（held_ms 为已沿用多久，
+        hold_ms 为上限），前端按 held_ms/hold_ms 淡出，到点自然消失而不是硬切。
         {"type":"record_started","session_id":..}
         {"type":"record_stopped","session":{...}}
         {"type":"pong"}
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import json
 import logging
 import time
@@ -28,13 +32,41 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from ..config import RECORD_FPS
+from ..config import POSE_SMOOTH, RECORD_FPS
 from ..services.pose_engine import PoseStabilizer, live_pose_engine
 from ..services.session_store import SessionRecorder
 from ..services.video_store import video_store
 
 logger = logging.getLogger("dancemate.ws")
 router = APIRouter()
+
+# 实时链路的到达统计：前端到底有没有在推帧、推得多快，是"骨架慢"最先要分清的事。
+# 只保留最近 2 秒多的时间戳，用于 /api/perf 诊断，不参与任何推理逻辑。
+_ARRIVALS: "collections.deque[float]" = collections.deque(maxlen=120)
+_LINK = {"frames": 0, "errors": 0}
+
+
+def link_stats() -> dict:
+    """最近窗口内的到达帧率与帧间隔，供 /api/perf 使用。"""
+    stamps = list(_ARRIVALS)
+    intervals = [(b - a) * 1000.0 for a, b in zip(stamps, stamps[1:])]
+    intervals.sort()
+    n = len(intervals)
+    fps = 0.0
+    if n and stamps[-1] > stamps[0]:
+        fps = (len(stamps) - 1) / (stamps[-1] - stamps[0])
+    pick = (lambda q: intervals[min(n - 1, int(q * (n - 1)))]) if n else (lambda q: None)
+    return {
+        "total_frames": _LINK["frames"],
+        "errors": _LINK["errors"],
+        "fps": round(fps, 1),
+        "interval_ms": {
+            "p50": round(pick(0.5), 1) if n else None,
+            "p95": round(pick(0.95), 1) if n else None,
+        },
+        "idle_s": round(time.monotonic() - stamps[-1], 1) if stamps else None,
+        "client": _LINK.get("client"),
+    }
 
 
 @router.websocket("/ws/practice")
@@ -56,7 +88,7 @@ async def practice_socket(ws: WebSocket) -> None:
         "latest_mask": None,
     }
     recorder: Optional[SessionRecorder] = None
-    stabilizer = PoseStabilizer()
+    stabilizer = PoseStabilizer(POSE_SMOOTH)
 
     async def send_json(payload: Dict[str, Any]) -> None:
         async with send_lock:
@@ -79,7 +111,7 @@ async def practice_socket(ws: WebSocket) -> None:
             started = time.perf_counter()
             pose, mask, stages = await live_pose_engine.estimate_jpeg_with_mask_timed(data)
             # 漂移帧剔除 + 自适应平滑 + 丢帧补齐（实时显示与录制共用同一结果）
-            pose = stabilizer.filter(pose)
+            pose, held_ms, hold_ms = stabilizer.filter_meta(pose)
             state["latest_pose"] = pose
             state["latest_mask"] = mask
             server_ms = (time.perf_counter() - started) * 1000.0
@@ -92,6 +124,11 @@ async def practice_socket(ws: WebSocket) -> None:
                     "server_ms": round(server_ms, 1),
                     "stages": stages,
                     "dropped": state["dropped"],
+                    # 本帧是否为「丢帧补齐」的沿用骨架，以及已沿用多久/上限多久：
+                    # 前端据此淡出，避免补帧到点后骨架突然消失
+                    "stale": held_ms > 0,
+                    "held_ms": held_ms,
+                    "hold_ms": hold_ms,
                     "ts": round(time.time(), 4),
                 }
             )
@@ -99,6 +136,7 @@ async def practice_socket(ws: WebSocket) -> None:
         except (WebSocketDisconnect, RuntimeError):
             state["closed"] = True
         except Exception:  # noqa: BLE001
+            _LINK["errors"] += 1
             logger.exception("实时推理失败")
         finally:
             state["busy"] = False
@@ -113,6 +151,8 @@ async def practice_socket(ws: WebSocket) -> None:
 
             data = message.get("bytes")
             if data is not None:
+                _LINK["frames"] += 1
+                _ARRIVALS.append(time.monotonic())
                 # 录制与推理解耦：推理忙时也按帧率存帧，骨架沿用最近一次稳定结果，
                 # 这样录制帧率不再被推理吞吐卡住（回放更流畅）
                 if recorder is not None:
@@ -130,6 +170,13 @@ async def practice_socket(ws: WebSocket) -> None:
                 continue
 
             kind = command.get("type")
+
+            if kind == "client_stats":
+                # 浏览器自报的采集速率/编码耗时/相机延迟：服务端指标看不出"慢在采集还是慢在显示"
+                _LINK["client"] = {
+                    key: value for key, value in command.items() if key != "type"
+                } | {"at": round(time.time(), 1)}
+                continue
 
             if kind == "record_start":
                 if recorder is not None:

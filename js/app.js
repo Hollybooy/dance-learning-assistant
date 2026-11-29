@@ -31,6 +31,36 @@ const $ = (id) => document.getElementById(id);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/* ------------------------------------------------------------- 渲染档位 */
+
+/**
+ * 检测浏览器是不是在用「软件光栅化」跑（显卡加速没生效）。
+ *
+ * 实测：这台机器上 Edge 落到 ANGLE + "Microsoft Basic Render Driver"（WARP 软件光栅化），
+ * 练习页有 9 层 backdrop-filter 盖在正在播放的视频上——每帧都要在 CPU 上重做一次
+ * 全区域高斯模糊，rAF 从 60fps 掉到 12fps，连摄像头抓帧的 toBlob 都被拖到 1 秒
+ * （抓帧只剩 1fps，录出来就是幻灯片）。检测到软件渲染就降级：关掉模糊、压叠加层倍率、
+ * 降低上传图尺寸，代价只是界面少一点毛玻璃。
+ */
+const LOW_GPU = (() => {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (!gl) return true; // 连 WebGL 都拿不到，必然是软件路径
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    return /swiftshader|basic render driver|llvmpipe|software (rasterizer|adapter)|microsoft basic/i.test(name);
+  } catch {
+    return false;
+  }
+})();
+
+if (LOW_GPU) {
+  document.documentElement.classList.add('is-lowgpu');
+  // 供 live.js 读取：软件渲染时上传图降到 384 长边，读回与编码都省一半
+  window.__dmLowGpu = true;
+}
+
 const FAV_KEY = 'danceplus_favorites_v1';
 const USER_KEY = 'danceplus_user_v1';
 const SETTINGS_KEY = 'danceplus_settings_v1';
@@ -80,6 +110,10 @@ const state = {
   livePoseRaw: null, // 最新一次推理结果
   livePoseAt: 0,
   liveMask: null,
+  liveStale: false, // 当前骨架是否为「丢帧补齐」的沿用帧
+  liveHeldMs: 0, // 已沿用多久（服务端口径，用于埋点/调试）
+  liveStaleAt: 0, // 本帧补帧的起点（本地时钟），淡出按 60fps 连续计算
+  liveHoldMs: 0, // 补帧上限（由后端下发）
   compare: true,
   skeleton: true,
   shadows: true,
@@ -366,6 +400,13 @@ async function applyRoute() {
   closeRail();
   main.scrollTop = 0;
 
+  if (prev === 'learning' && name !== 'learning') {
+    // 离开跟练页必须停掉教学视频：跳去回放页时它原来会在后台继续播（还带声音）
+    teachVideo.pause();
+    clearTimeout(autoplayTimer);
+    autoplayTimer = 0;
+    setTeachBadge('');
+  }
   if (prev === 'learning' && name !== 'learning' && !state.recording) live.stop();
   if (name !== 'classes') stopArc(prev === 'classes');
   if (name !== 'home') stopRecAuto();
@@ -1430,11 +1471,14 @@ function updateSegProgress() {
   const dot = $('teach-progress-dot');
   const progress = $('teach-progress');
   const label = $('seg-time');
+  // 同时更新画面最下沿那条 2px 进度线（控制条收起时也能看到进度）
+  const media = document.querySelector('#view-learn .stage__media');
 
   if (!segment) {
     fill.style.width = '0%';
     dot.style.left = '0%';
     label.textContent = '-- / --';
+    media?.style.setProperty('--seg-progress', '0');
     return;
   }
   const start = segment.start || 0;
@@ -1445,6 +1489,7 @@ function updateSegProgress() {
   const percent = Math.min(100, Math.max(0, ratio * 100));
   fill.style.width = `${percent}%`;
   dot.style.left = `${percent}%`;
+  media?.style.setProperty('--seg-progress', (percent / 100).toFixed(4));
   progress.setAttribute('aria-valuenow', String(Math.round(percent)));
   label.textContent = `${formatTime(t - start)} / ${formatTime(span)}`;
   updateTeachPlayButton();
@@ -1531,7 +1576,7 @@ function handleSegmentEnd(fromEnded = false) {
   teachVideo.pause();
   updateSegProgress();
   if (state.recording) {
-    live.sendRecordStop();
+    stopRecording();
     return;
   }
   if (!state.segments.length) return;
@@ -1787,7 +1832,17 @@ function renderFavorite() {
 
 /* -------------------------------------------------------------- 性能埋点 */
 
-const perf = { teach: 0, live: 0, replay: 0, dropped: 0, serverMs: 0, stages: null };
+const perf = {
+  teach: 0,
+  live: 0,
+  replay: 0,
+  dropped: 0,
+  serverMs: 0,
+  stages: null,
+  encodeMs: 0,
+  frameAgeMs: 0,
+  cameraMs: 0,
+};
 let teachFpsHandle = 0;
 let teachFpsMode = '';
 
@@ -1832,8 +1887,14 @@ function initPerfHud() {
     $('perf-live').textContent = `接收 ${perf.live} fps · 推理 ${Math.round(perf.serverMs)}ms`;
     const stages = perf.stages;
     $('perf-stage').textContent = stages
-      ? `解码 ${stages.decode_ms} · 骨架 ${stages.infer_ms} · 掩码 ${stages.mask_ms} ms`
-      : '分阶段耗时 --';
+      ? `解码 ${stages.decode_ms} · 骨架 ${stages.infer_ms} · 掩码 ${stages.mask_ms} · 编码 ${Math.round(perf.encodeMs)} ms`
+      : `分阶段耗时 -- · 编码 ${Math.round(perf.encodeMs)} ms`;
+    if ($('perf-hud-note')) {
+      // 抓帧→回显的实测总时长；相机列是摄像头自身出帧延迟，>120ms 通常是曝光/虚拟摄像头
+      const gpuNote = LOW_GPU ? ' · 软件渲染（帧率上限约 15fps，打开显卡加速可到 60）' : '';
+      $('perf-hud-note').textContent =
+        `抓帧→回显 ${Math.round(perf.frameAgeMs)}ms · 相机 ${Math.round(perf.cameraMs)}ms` + gpuNote;
+    }
     $('perf-drop').textContent = `丢帧 ${perf.dropped}/s`;
     $('perf-replay').textContent = `回放 ${perf.replay} fps`;
     perf.teach = 0;
@@ -1847,14 +1908,22 @@ function initPerfHud() {
 
 const live = new LivePoseStream({
   video: cameraVideo,
-  onPose: ({ pose, mask, serverMs, rtt, stages, dropped }) => {
+  onPose: ({ pose, mask, serverMs, rtt, stages, dropped, stale, heldMs, holdMs, encodeMs, frameAgeMs, cameraMs }) => {
     perf.live += 1;
     perf.dropped += dropped;
     perf.serverMs = serverMs;
     perf.stages = stages;
+    perf.encodeMs = encodeMs || 0;
+    perf.frameAgeMs = frameAgeMs || 0;
+    perf.cameraMs = cameraMs || 0;
     state.livePoseRaw = pose;
     state.livePoseAt = performance.now();
     state.liveMask = mask ?? null;
+    state.liveStale = Boolean(stale) && Boolean(pose);
+    state.liveHeldMs = heldMs || 0;
+    state.liveHoldMs = holdMs || 0;
+    // 用「本地 now - 已沿用时长」反推补帧起点：绘制循环里按真实时间淡出，不受回包频率限制
+    state.liveStaleAt = state.liveStale ? performance.now() - state.liveHeldMs : 0;
     $('latency-badge').textContent = `延时 ${Math.round(rtt)}ms · 推理 ${Math.round(serverMs)}ms`;
     setConn(true, '实时链路在线');
     $('rail-state').textContent = '实时链路在线';
@@ -1862,16 +1931,23 @@ const live = new LivePoseStream({
   onStatus: (text) => {
     $('latency-badge').textContent = text;
     if (text.includes('已连接')) {
+      cancelFrozenPoseClear();
       hideCamError();
       setConn(true, '实时链路在线');
       $('rail-state').textContent = '实时链路在线';
     } else if (text.includes('断开') || text.includes('不可用')) {
       setConn(false, '实时链路中断');
       $('rail-state').textContent = '离线';
+      // 断线时摄像头画面还在播，骨架却定格在最后一帧——看起来就像"识别越来越慢"，
+      // 其实是收不到数据了。一秒内没恢复就清掉，别让人误判成性能问题。
+      scheduleFrozenPoseClear();
     } else if (text === '已停止') {
+      cancelFrozenPoseClear();
       state.livePose = null;
       state.livePoseRaw = null;
       state.liveMask = null;
+      state.liveStale = false;
+      state.liveStaleAt = 0;
       $('latency-badge').textContent = '未开启';
       setConn(false, '未连接');
       $('rail-state').textContent = '离线';
@@ -1884,11 +1960,21 @@ const live = new LivePoseStream({
     button.querySelector('span').textContent = recording ? '结束录制' : '开始录制';
 
     if (recording) {
+      recordStartedAt = performance.now();
+      const segment = state.segments[state.current];
+      const start = segment ? segment.start || 0 : 0;
+      const end = segmentEndOf(segment);
+      startRecordWatch(end > start ? end - start : 0);
       enterRecordingLayout();
       $('replay-status').textContent = `录制中：${title}`;
       toast('开始录制，跟随教学片段完成动作');
       speakCoachTip('开始录制，我盯着你的动作');
     } else {
+      stopRecordWatch();
+      // 录制结束就停住教学视频：紧接着会跳到回放页，不停的话它在后台一直放声音
+      teachVideo.pause();
+      clearTimeout(autoplayTimer);
+      autoplayTimer = 0;
       exitRecordingLayout();
       if (session) {
         $('replay-status').textContent = `已保存：${session.title}`;
@@ -1906,6 +1992,27 @@ function setConn(online, text) {
   badge.classList.toggle('is-online', online);
   badge.classList.toggle('is-error', !online && text.includes('中断'));
   badge.querySelector('span').textContent = text;
+}
+
+let frozenPoseTimer = 0;
+
+/** 断线 1 秒仍未恢复，就把定格的骨架清掉（否则会被误看成"识别很慢"）。 */
+function scheduleFrozenPoseClear(delay = 1000) {
+  cancelFrozenPoseClear();
+  frozenPoseTimer = setTimeout(() => {
+    state.livePose = null;
+    state.livePoseRaw = null;
+    state.liveMask = null;
+    state.liveStale = false;
+    state.liveStaleAt = 0;
+  }, delay);
+}
+
+function cancelFrozenPoseClear() {
+  if (frozenPoseTimer) {
+    clearTimeout(frozenPoseTimer);
+    frozenPoseTimer = 0;
+  }
 }
 
 function cameraErrorMessage(error) {
@@ -1958,11 +2065,17 @@ async function ensureLive() {
 
 /* ------------------------------------------------------------- 骨架叠加绘制 */
 
+// 叠加层渲染倍率上限：高 DPI 屏上 2x 会让 canvas 面积翻 4 倍，
+// 60fps 重绘（带 shadowBlur）时主线程会被吃满，连摄像头抓帧都被拖慢。
+// 慢机器上按实测帧耗时自适应降档，肉眼几乎看不出差别。
+// 软件渲染（LOW_GPU）直接锁 1x：CPU 光栅化下每一像素都要自己算。
+let overlayDprCap = LOW_GPU ? 1 : 2;
+
 function prepareCanvas(canvas) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, overlayDprCap);
   if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
@@ -2012,7 +2125,7 @@ function drawTeachOverlay() {
     if (state.shadows && state.liveMask) {
       const shadowRect = mapShadowRect(flippedLive, liveRect, frame.pose, rect);
       if (shadowRect) {
-        drawShadow(ctx, state.liveMask, shadowRect, '#00e5a0', 0.3, true);
+        drawShadow(ctx, state.liveMask, shadowRect, '#00e5a0', livePoseAlpha(0.3), true);
         liveRectNorm = {
           x: (shadowRect.x - rect.x) / rect.w,
           y: (shadowRect.y - rect.y) / rect.h,
@@ -2030,7 +2143,7 @@ function drawTeachOverlay() {
           color: '#00e5a0',
           lineWidth: 2,
           dashed: true,
-          alpha: 0.55,
+          alpha: livePoseAlpha(0.55),
           jointAlpha: 0.45,
         });
       }
@@ -2530,6 +2643,8 @@ function handleVoiceMessage(message) {
   }
   if (message.type === 'asr') {
     console.info(`[语音] ${message.text}（${message.asr_ms}ms）`);
+    // 识别要等 0.3s 静音尾巴 + 0.7s 推理，先回显听到的内容，等待感会短很多
+    if (state.settings.voiceTips && message.text) toast(`听到「${message.text}」`);
     return;
   }
   if (message.type === 'command') {
@@ -2688,9 +2803,15 @@ async function handleVoiceCommand(message) {
       toast('先选一个课程再录制');
       return 'silent';
     }
-    if (state.route !== 'learning') navigate('#/learning');
-    if (action === 'record_start' && !state.recording) $('record-btn').click();
-    if (action === 'record_stop' && state.recording) $('record-btn').click();
+    if (action === 'record_start' && !state.recording) {
+      if (state.route !== 'learning') {
+        navigate('#/learning');
+        await waitTeachingReady();
+      }
+      // 语音下指令时人已经站好了，再数 3 秒纯属干等：直接开录
+      await startRecording({ immediate: true });
+    }
+    if (action === 'record_stop' && state.recording) stopRecording();
     // 开始/结束的播报由录制状态回调负责，这里不再重复
     return 'silent';
   }
@@ -2831,7 +2952,7 @@ function drawCameraOverlay() {
     drawPose(ctx, state.livePose, rect, {
       color: '#00e5a0',
       lineWidth: 2.5,
-      alpha: 0.8,
+      alpha: livePoseAlpha(0.8),
       jointAlpha: 0.45,
       shadow: true,
     });
@@ -2857,9 +2978,9 @@ function drawCameraOverlay() {
 
 /**
  * 骨架插值：服务端 ~20fps 回一次结果，绘制循环是 60fps。
- * 每帧把显示骨架朝最新结果挪 80%（≈2 帧内到位，约 20ms），
- * 插值本身只负责"补间"，不再额外制造滞后；超过 700ms 没有新结果说明
- * 链路卡了/人离开画面，先保持原样别乱飘。
+ * 每帧把显示骨架朝最新结果挪 92%（≈1 帧内到位，约 16ms）——原先 80% 相当于
+ * 又叠了一层 ~2 帧的低通滤波，和服务端平滑叠加后才显得「手比画面慢半拍」。
+ * 超过 700ms 没有新结果说明链路卡了/人离开画面，先保持原样别乱飘。
  */
 function smoothLivePose() {
   const raw = state.livePoseRaw;
@@ -2868,13 +2989,62 @@ function smoothLivePose() {
     return;
   }
   const stale = performance.now() - state.livePoseAt > 700;
-  state.livePose = stale || !state.livePose ? raw : smoothPose(state.livePose, raw, 0.8);
+  state.livePose = stale || !state.livePose ? raw : smoothPose(state.livePose, raw, 0.92);
 }
 
+/* 丢帧补齐的淡出：后端拿不到人时会沿用上一帧骨架（hold_ms），这里按「已经撑了多久」
+   调暗——前 40% 保持满亮度，短抖动完全无感；后 60% 线性降到 0，等后端到点返回 null
+   时骨架已经看不见，不会硬切消失。 */
+const LIVE_STALE_SOLID = 0.4;
+function livePoseAlpha(base) {
+  if (!state.liveStale) return base;
+  const limit = state.liveHoldMs || 600;
+  const progress = Math.min(1, Math.max(0, performance.now() - state.liveStaleAt) / limit);
+  if (progress <= LIVE_STALE_SOLID) return base;
+  return base * (1 - (progress - LIVE_STALE_SOLID) / (1 - LIVE_STALE_SOLID));
+}
+
+/* 叠加层自检：主线程被绘制吃满时，摄像头抓帧（toBlob 回调）会被拖到 100ms 以上，
+   表现就是「骨骼很慢」。这里实测每帧绘制耗时、rAF 帧率和长任务，自适应降倍率，
+   并把数字交给 live.js 报给服务端（/api/perf）。 */
+const overlayDiag = { rafFps: 0, drawFps: 0, drawMs: 0, longMs: 0 };
+window.__dmDiag = overlayDiag;
+try {
+  if (typeof PerformanceObserver === 'function') {
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) overlayDiag.longMs += entry.duration;
+    }).observe({ entryTypes: ['longtask'] });
+  }
+} catch {
+  /* 不支持 longtask 就只保留其余指标 */
+}
+
+// 骨架叠加的刷新间隔：有显卡加速时每 12ms 一画（约 60fps，和摄像头同频），
+// 软件渲染时降到 34ms（约 29fps）——CPU 光栅化下多画只是白吃主线程，还会拖慢抓帧编码
+const OVERLAY_MIN_INTERVAL = LOW_GPU ? 34 : 12;
+let lastOverlayAt = 0;
+let overlayDtEma = 16.7;
+let overlayDrawEma = 8;
+
 function overlayLoop() {
-  smoothLivePose();
-  drawTeachOverlay();
-  drawCameraOverlay();
+  const now = performance.now();
+  const dt = lastOverlayAt ? now - lastOverlayAt : 16.7;
+  lastOverlayAt = now;
+  overlayDtEma = overlayDtEma * 0.9 + dt * 0.1;
+  overlayDiag.rafFps = 1000 / Math.max(1, overlayDtEma);
+
+  if (dt >= OVERLAY_MIN_INTERVAL) {
+    smoothLivePose();
+    drawTeachOverlay();
+    drawCameraOverlay();
+    const cost = performance.now() - now;
+    overlayDrawEma = overlayDrawEma * 0.9 + cost * 0.1;
+    overlayDiag.drawMs = overlayDrawEma;
+    overlayDiag.drawFps = 1000 / Math.max(1, dt + cost);
+    // 持续偏慢就降倍率：先降到 1.5x，还慢退回 1x（1080p 下骨架线依旧清晰）
+    if (overlayDrawEma > 24 && overlayDprCap > 1.5) overlayDprCap = 1.5;
+    else if (overlayDrawEma > 40 && overlayDprCap > 1) overlayDprCap = 1;
+  }
   requestAnimationFrame(overlayLoop);
 }
 
@@ -3183,12 +3353,12 @@ function replayCamLoop() {
   note.hidden = true;
   const rect = fitRect(width, height, video.videoWidth, video.videoHeight);
   if (state.shadows && state.liveMask) {
-    drawShadow(ctx, state.liveMask, rect, '#00e5a0', 0.3);
+    drawShadow(ctx, state.liveMask, rect, '#00e5a0', livePoseAlpha(0.3));
   }
   drawPose(ctx, state.livePose, rect, {
     color: '#00e5a0',
     lineWidth: 2.6,
-    alpha: 0.85,
+    alpha: livePoseAlpha(0.85),
     jointAlpha: 0.45,
     shadow: true,
   });
@@ -3781,6 +3951,168 @@ async function runSearch() {
 
 /* ------------------------------------------------------ 跟练界面：分屏 / 弹窗 / 灵动岛 */
 
+/* ---------------------------------------------------------- 录制的开始与收尾 */
+
+let recordStartedAt = 0; // 本次录制起点（performance.now）
+let recordWatchTimer = 0;
+let recordStopSent = false;
+let recordSpan = 0; // 本段计划录制时长（视频秒）
+
+function stopRecording() {
+  if (!state.recording || recordStopSent) return;
+  recordStopSent = true;
+  live.sendRecordStop();
+}
+
+function startRecordWatch(spanSeconds) {
+  stopRecordWatch();
+  recordSpan = Math.max(0, Number(spanSeconds) || 0);
+  recordStopSent = false;
+  recordWatchTimer = window.setInterval(checkRecordWatch, 100);
+}
+
+function stopRecordWatch() {
+  if (recordWatchTimer) {
+    clearInterval(recordWatchTimer);
+    recordWatchTimer = 0;
+  }
+  recordSpan = 0;
+}
+
+/**
+ * 录制到点自动收尾。
+ *
+ * 原来只靠 handleSegmentEnd() 在 timeupdate 里判断段末，而那条路径会因为
+ * segmentEndLocked 没复位、教学视频被暂停、或段信息缺失（segmentEndOf 返回 0）
+ * 静默 return——表现就是「7 秒到了还在录」。这里独立计时，双保险：
+ * 教学视频播到段末立刻停；视频没走完（暂停/卡住/跳段失败）就用墙钟兜底，
+ * 最多比计划多录 1.5 秒。
+ */
+function checkRecordWatch() {
+  if (!state.recording || recordStopSent) return;
+  const segment = state.segments[state.current];
+  const end = segmentEndOf(segment);
+  if (end > 0 && teachVideo.currentTime >= end - 0.08) {
+    stopRecording();
+    return;
+  }
+  if (!recordSpan || !recordStartedAt) return;
+  const rate = teachVideo.playbackRate || 1;
+  const elapsed = (performance.now() - recordStartedAt) / 1000;
+  if (elapsed >= recordSpan / rate + 1.5) stopRecording();
+}
+
+/**
+ * 等跟练页把教学视频挂上。navigate() 只改 hash，页面渲染和视频 src 赋值是异步的，
+ * 语音「开始录制」紧跟着就跑，不等一下会对着还没加载的视频 seek。
+ */
+async function waitTeachingReady(timeout = 2500) {
+  const deadline = performance.now() + timeout;
+  while (performance.now() < deadline) {
+    if (state.route === 'learning' && teachVideo.readyState >= 1) return true;
+    await sleep(50);
+  }
+  return false;
+}
+
+/** 把教学视频精确对到某段第一帧（seek 是异步的，必须等 seeked 才可靠）。 */
+async function seekToSegmentStart(index) {
+  const segment = state.segments[index];
+  if (!segment) return teachVideo.currentTime;
+  // 刚进入跟练页时元数据可能还没到，直接改 currentTime 会被丢掉
+  if (teachVideo.readyState < 1) {
+    try {
+      await waitVideoEvent(teachVideo, 'loadedmetadata', 3000);
+    } catch {
+      /* 加载失败就按当前时间开录 */
+    }
+  }
+  const target = segment.start || 0;
+  teachVideo.pause();
+  if (Math.abs(teachVideo.currentTime - target) > 0.04) {
+    // 先挂监听再 seek，避免 seeked 抢在监听之前触发
+    const seeked = waitVideoEvent(teachVideo, 'seeked', 1500).catch(() => {});
+    teachVideo.currentTime = target;
+    await seeked;
+    // 有些编码 seek 完会落在关键帧附近，这里再纠一次（瞬时且不等待）
+    if (Math.abs(teachVideo.currentTime - target) > 0.1) teachVideo.currentTime = target;
+  }
+  updateSegProgress();
+  return target;
+}
+
+/**
+ * 开始录制。
+ * immediate=true 供语音指令使用：用户说完「开始录制」时人已经站好了，
+ * 再数 3 秒纯属干等，直接开录 + 播报一句确认。
+ */
+async function startRecording({ immediate = false } = {}) {
+  if (!state.video) {
+    toast('请先选择一个教学视频', 'error');
+    return;
+  }
+  if (state.recording || countdownActive) return;
+
+  clearTimeout(autoplayTimer);
+  autoplayTimer = 0;
+  // 需求：点击开始录制后立即切换为左右分屏（左教学 / 右摄像头）
+  enterRecordingLayout();
+
+  if (!live.running) {
+    await ensureLive();
+    if (!live.running) {
+      exitRecordingLayout();
+      return;
+    }
+  }
+
+  // 倒计时期间必须停住教学视频：否则 3 秒数完，画面已经从片段中段开始了
+  teachVideo.pause();
+
+  const seconds = immediate ? 0 : Number($('countdown-select').value) || 0;
+  if (seconds > 0) {
+    countdownActive = true;
+    const overlay = $('countdown-overlay');
+    const num = $('countdown-num');
+    const label = $('record-btn').querySelector('span');
+    for (let left = seconds; left > 0 && live.running && !state.recording; left -= 1) {
+      overlay.hidden = false;
+      num.textContent = String(left);
+      label.textContent = `${left}s 后开始`;
+      await sleep(1000);
+    }
+    overlay.hidden = true;
+    label.textContent = state.recording ? '结束录制' : '开始录制';
+    countdownActive = false;
+    if (!live.running || state.recording) {
+      if (!state.recording) exitRecordingLayout();
+      return;
+    }
+  }
+
+  // 段末锁可能还停在上一次自动连播上，先复位，否则录制收尾判断会被直接跳过
+  segmentEndLocked = false;
+
+  const segment = state.segments[state.current];
+  const startAt = await seekToSegmentStart(state.current);
+  // 段信息缺 end 时用视频总长兜底，别让墙钟计时因为 span=0 直接失效
+  let span = segment ? Math.max(0, segmentEndOf(segment) - (segment.start || 0)) : 0;
+  if (!span && Number.isFinite(teachVideo.duration)) {
+    span = Math.max(0, teachVideo.duration - startAt);
+  }
+
+  recordStartedAt = performance.now();
+  live.sendRecordStart({
+    video_id: state.video.id,
+    segment_index: state.current,
+    teach_time: Number(startAt.toFixed(3)),
+    teach_rate: Number(teachVideo.playbackRate.toFixed(3)),
+    title: `${state.video.title} · 片段 ${state.current + 1}`,
+  });
+  startRecordWatch(span);
+  teachVideo.play().catch(() => {});
+}
+
 function enterRecordingLayout() {
   $('learn-stage').classList.add('is-recording');
   showDock();
@@ -3840,8 +4172,63 @@ function hideDock() {
 function scheduleDockHide() {
   clearTimeout(dockHideTimer);
   dockHideTimer = setTimeout(() => {
-    if (!$('stage-dock')?.matches(':hover')) hideDock();
-  }, 2600);
+    // 弹层开着、或者鼠标正停在控制条上时先别收，免得点一半消失
+    if (!$('dock-pop')?.hidden) return;
+    if ($('stage-dock')?.matches(':hover')) return;
+    hideDock();
+  }, 1400);
+}
+
+/**
+ * 控制条的「片段 / 设置」两个按钮。
+ * 次要开关（倍速、倒计时、骨架、阴影、自动播放、语音、对比轮廓）都收进设置弹层里，
+ * 画面上只留一行，跟练时不再挡住动作。
+ */
+function bindDockMenus() {
+  const dock = $('stage-dock');
+  const pop = $('dock-pop');
+  const more = $('dock-more');
+  const films = $('dock-films');
+  const carousel = $('learn-carousel');
+  if (!dock || !pop || !more) return;
+
+  const setPop = (open) => {
+    pop.hidden = !open;
+    more.setAttribute('aria-expanded', String(open));
+    more.classList.toggle('is-on', open);
+    if (open) showDock();
+  };
+
+  more.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setPop(pop.hidden);
+  });
+
+  films?.addEventListener('click', () => {
+    const open = !!(carousel && carousel.hidden);
+    if (!carousel) return;
+    carousel.hidden = !open;
+    dock.classList.toggle('is-films', open);
+    films.setAttribute('aria-expanded', String(open));
+    films.classList.toggle('is-on', open);
+    if (open) {
+      showDock();
+      renderFilmstrip();
+    }
+  });
+
+  document.addEventListener('pointerdown', (event) => {
+    if (pop.hidden) return;
+    if (pop.contains(event.target) || more.contains(event.target)) return;
+    setPop(false);
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !pop.hidden) setPop(false);
+  });
+
+  // 鼠标一离开控制条就收，别让它一直贴在画面上
+  dock.addEventListener('pointerleave', scheduleDockHide);
 }
 
 /** 鼠标在界面内持续移动 1.5 秒后，弹出播放控制 */
@@ -4376,63 +4763,12 @@ function bindEvents() {
     toast(added ? '已收藏该课程' : '已取消收藏');
   });
 
-  $('record-btn').addEventListener('click', async () => {
-    if (!state.video) {
-      toast('请先选择一个教学视频', 'error');
-      return;
-    }
+  $('record-btn').addEventListener('click', () => {
     if (state.recording) {
-      live.sendRecordStop();
+      stopRecording();
       return;
     }
-    if (countdownActive) return;
-    // 录制期间不允许自动跳段，先把排队的跳转取消
-    clearTimeout(autoplayTimer);
-    autoplayTimer = 0;
-
-    // 需求：点击开始录制后立即切换为左右分屏（左教学 / 右摄像头）
-    enterRecordingLayout();
-
-    if (!live.running) {
-      ensureLive();
-      return;
-    }
-
-    const seconds = Number($('countdown-select').value) || 0;
-    if (seconds > 0) {
-      countdownActive = true;
-      const overlay = $('countdown-overlay');
-      const num = $('countdown-num');
-      const label = $('record-btn').querySelector('span');
-      for (let left = seconds; left > 0 && live.running; left -= 1) {
-        overlay.hidden = false;
-        num.textContent = String(left);
-        label.textContent = `${left}s 后开始`;
-        await sleep(1000);
-      }
-      overlay.hidden = true;
-      label.textContent = state.recording ? '结束录制' : '开始录制';
-      countdownActive = false;
-      if (!live.running || state.recording) {
-        if (!state.recording) exitRecordingLayout();
-        return;
-      }
-    }
-
-    const segment = state.segments[state.current];
-    const startAt = segment ? segment.start : teachVideo.currentTime;
-    live.sendRecordStart({
-      video_id: state.video.id,
-      segment_index: state.current,
-      teach_time: Number(startAt.toFixed(3)),
-      teach_rate: Number(teachVideo.playbackRate.toFixed(3)),
-      title: `${state.video.title} · 片段 ${state.current + 1}`,
-    });
-    if (segment) {
-      teachVideo.currentTime = segment.start;
-      updateSegProgress();
-      teachVideo.play().catch(() => {});
-    }
+    startRecording();
   });
 
   $('refresh-sessions').addEventListener('click', () => refreshSessions(false));
@@ -4691,6 +5027,7 @@ function init() {
   initRail();
   bindEvents();
   bindDockMovement();
+  bindDockMenus();
   renderCategories();
 
   // 应用本机保存的个性化设置

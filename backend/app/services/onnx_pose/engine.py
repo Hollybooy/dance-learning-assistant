@@ -20,17 +20,34 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
-from ...config import MASK_BACKEND, ORT_DETECT_INTERVAL, ORT_PROVIDER, YOLO_IMGSZ, YOLO_MASK_INTERVAL
+from ...config import (
+    MASK_BACKEND,
+    ORT_DETECT_INTERVAL,
+    ORT_PROVIDER,
+    POSE_THREAD_PRIORITY,
+    YOLO_IMGSZ,
+    YOLO_MASK_INTERVAL,
+)
 from ..model_store import ensure_onnx_pose_models, yolo_mask_model_path
+from ..perf_tuning import boost_current_thread
 from .mp_persondet import MPPersonDet
 from .mp_pose import MPPose
-from .ort_net import OrtNet
+from .ort_net import OrtNet, dml_device_label, device_label, select_dml_device
 
 logger = logging.getLogger("dancemate.pose")
 
 
+def _boost_worker_thread() -> None:
+    """推理工作线程创建时提权，减少被音频/编码线程抢占的长尾。"""
+    boost_current_thread(POSE_THREAD_PRIORITY)
+
+
 class OnnxPoseEngine:
     MASK_SIZE = 96
+    # 检测器连续扑空时允许沿用旧 ROI 的帧数（约 1/4 秒 @30fps）
+    PERSON_HOLD_FRAMES = 8
+    # 姿态模型失败后的「放大 ROI」补救倍数：半身/贴脸入镜时框太紧会判低置信
+    RESCUE_ENLARGE = (1.35, 1.65)
 
     def __init__(
         self,
@@ -60,11 +77,23 @@ class OnnxPoseEngine:
         self._mask_generation = 0
         self._mask_misses = 0
         self._pose_misses = 0
+        # 检测器偶发扑空时沿用上一帧 ROI：站得太近/半身出画时人体检测分会掉到
+        # 阈值以下，但姿态模型本身还有把握，整帧丢掉太亏（实测特写场景能救回大半）
+        self._person_hold = 0
+        self._detect_misses = 0
+        self._rescue_hits = 0
+        self._miss_frames = 0
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=name, initializer=_boost_worker_thread
+        )
         # 阴影单独一个线程：YOLO 比骨架贵，异步更新，避免拖慢每帧的关键点返回
         self._mask_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"{name}-mask")
         self.providers: List[str] = []
+        # 实际绑定的显卡（DirectML）或 CPU，暴露给 /api/perf 做「真的用上 GPU 了吗」自检
+        self._device_label = ""
+        self._infer_ms_ema = 0.0
+        self._frames = 0
 
     def _ensure_model(self) -> None:
         if self._pose is not None:
@@ -80,7 +109,8 @@ class OnnxPoseEngine:
             self._det = MPPersonDet(str(det_path), scoreThreshold=0.35, net=det_net)
             self._pose = MPPose(str(pose_path), confThreshold=0.3, net=pose_net)
             self.providers = pose_net.providers
-            logger.info("ONNX 姿态模型已加载：%s", self.providers)
+            self._device_label = pose_net.device_label
+            logger.info("ONNX 姿态模型已加载：%s（%s）", self.providers, self._device_label)
 
             if MASK_BACKEND == "yolo" and self._with_segmentation:
                 mask_path = yolo_mask_model_path(YOLO_IMGSZ)
@@ -110,16 +140,28 @@ class OnnxPoseEngine:
         persons = self._det.infer(frame_bgr)
         self._since_detect = 0
         if persons is None or len(persons) == 0:
+            self._detect_misses += 1
+            # 检测器扑空不等于人不在：往后退半步、走到画面边缘时检测分常掉到
+            # 0.35 以下，而姿态模型拿着旧 ROI 依然能出点。短暂沿用旧 ROI，
+            # 连续 PERSON_HOLD_FRAMES 帧都扑空才真正判定「人已离开」。
+            if self._person is not None and self._person_hold < self.PERSON_HOLD_FRAMES:
+                self._person_hold += 1
+                return self._person
             self._person = None
             return None
+        self._person_hold = 0
         # 实时跟练只保留画面中最可信的一个人
         self._person = persons[int(np.argmax(persons[:, 12]))]
         return self._person
 
     def _infer(self, frame_bgr: np.ndarray):
         """推理入口：单帧出错（DML 偶发 0x80004005 等）时退回上一帧骨架，避免整条链路卡住。"""
+        started = time.perf_counter()
+        hit = False
         try:
-            return self._infer_inner(frame_bgr)
+            pose, mask = self._infer_inner(frame_bgr)
+            hit = pose is not None
+            return pose, mask
         except Exception as exc:  # noqa: BLE001 - 一帧失败不能中断实时链路
             now = time.time()
             if now - self._last_error_at > 5:
@@ -128,6 +170,26 @@ class OnnxPoseEngine:
             self._person = None
             self._since_detect = 0
             return self._last_pose, self._mask_png
+        finally:
+            # 滚动平均单帧耗时（含检测/后处理/掩码），供 /api/perf 与性能面板判断长尾
+            cost = (time.perf_counter() - started) * 1000.0
+            self._infer_ms_ema = cost if self._infer_ms_ema <= 0 else self._infer_ms_ema * 0.9 + cost * 0.1
+            self._frames += 1
+            if not hit:
+                self._miss_frames += 1
+
+    def reset_perf(self) -> None:
+        """清空单帧耗时统计。
+
+        预热那一帧包含 DirectML 首次编译着色器，动辄几百毫秒；不清掉的话
+        `/api/perf` 会拿它当基准，前几十帧都显示几百毫秒，看起来像"GPU 没生效"。
+        """
+        self._infer_ms_ema = 0.0
+        self._frames = 0
+        self._miss_frames = 0
+        self._detect_misses = 0
+        self._pose_misses = 0
+        self._rescue_hits = 0
 
     def _infer_inner(self, frame_bgr: np.ndarray):
         self._ensure_model()
@@ -143,6 +205,14 @@ class OnnxPoseEngine:
                     self._reset_mask()
                 return None, self._mask_png
             result = self._pose.infer(frame_bgr, person)
+            if result is None:
+                # 贴脸/半身入镜时旧 ROI 框得太紧，模型因上下文不足判低置信。
+                # 放大一档重试（只在失败时发生，正常帧不额外开销），实测能救回大半。
+                for factor in self.RESCUE_ENLARGE:
+                    result = self._pose.infer(frame_bgr, person, enlarge=factor)
+                    if result is not None:
+                        self._rescue_hits += 1
+                        break
             if result is not None:
                 break
             self._person = None
@@ -156,6 +226,9 @@ class OnnxPoseEngine:
         self._mask_misses = 0
         self._pose_misses = 0
         _bbox, landmarks, _world, mask, _heatmap, _conf = result
+        # 模型输出 39 点：前 33 个是关键点（0–32，含鼻子/耳朵/脚踝/脚尖），
+        # 后 6 个是辅助点（见 mp_pose._postprocess 注释）。裁掉尾部辅助点即可，
+        # 不是砍掉脚部——27–32 与 MediaPipe 路径一致。
         pose = [
             [
                 round(float(x) / width, 4),
@@ -203,8 +276,34 @@ class OnnxPoseEngine:
         """新的练习会话开始时清掉上一段的 ROI 与阴影缓存。"""
         self._person = None
         self._since_detect = 0
+        self._person_hold = 0
         self._pose_misses = 0
         self._reset_mask()
+
+    def info(self) -> dict:
+        """给 /api/perf 的自检信息：推理到底跑在哪、单帧多快（不触发模型加载）。"""
+        device = self._device_label
+        if not device:
+            if self._provider == "dml":
+                probe = select_dml_device()
+                device = device_label(probe.device) if probe is not None else dml_device_label()
+            else:
+                device = "CPU"
+        frames = self._frames
+        return {
+            "backend": "onnx",
+            "provider": self._provider,
+            "providers": list(self.providers) or ["（模型未加载）"],
+            "device": device,
+            "loaded": self._pose is not None,
+            "detect_interval": self._detect_interval,
+            "infer_ms_avg": round(self._infer_ms_ema, 1),
+            "frames": frames,
+            "detect_misses": self._detect_misses,
+            "pose_misses": self._pose_misses,
+            "rescue_hits": self._rescue_hits,
+            "hit_rate": round(1 - self._miss_frames / frames, 3) if frames else 0.0,
+        }
 
     # ---------- 同步接口 ----------
     def estimate_sync_with_mask(self, frame_bgr: np.ndarray):
