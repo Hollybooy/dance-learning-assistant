@@ -14,6 +14,13 @@ class MPPose:
         # RoI will be larger so the performance will be better, but preprocess will be slower. Default to 1.
         self.PERSON_BOX_PRE_ENLARGE_FACTOR = 1
         self.PERSON_BOX_ENLARGE_FACTOR = 1.25
+        # 缩小用 INTER_AREA（抗锯齿），放大用 INTER_CUBIC：与全分辨率参照解比对，
+        # 384 长边采集时关键点中位误差 AREA 1.72px / LINEAR 1.68px / CUBIC 1.47px
+        self.upsample_interpolation = cv.INTER_CUBIC
+        # 热图精修（_refine_with_heatmap）默认关闭：拿全分辨率结果当参照做过 A/B，
+        # 中位误差 refine=0 是 1.78px、0.35 是 2.04px、0.7 是 2.73px —— 这个热图头比回归头粗，
+        # 开了反而变差。代码留着，需要时改这个数即可。
+        self.heatmap_refine = 0.0
 
         self.model = net if net is not None else cv.dnn.readNet(self.model_path)
         self.model.setPreferableBackend(self.backend_id)
@@ -82,11 +89,57 @@ class MPPose:
         #  get rotated image
         rotated_image = cv.warpAffine(image, rotation_matrix, (image.shape[1], image.shape[0]))
         #  get landmark bounding box
-        blob = cv.resize(rotated_image, dsize=self.input_size, interpolation=cv.INTER_AREA).astype(np.float32)
+        #  只有「缩小」时才适合 INTER_AREA：放大时 AREA 会退化成方块采样，等于先把人物糊一遍
+        #  再送进网络，远端关节（手腕/脚踝/指尖）的回归位置会跟着漂。
+        src_w = image.shape[1]
+        interp = cv.INTER_AREA if self.input_size[0] <= src_w else self.upsample_interpolation
+        blob = cv.resize(rotated_image, dsize=self.input_size, interpolation=interp).astype(np.float32)
         rotated_person_bbox = np.array([[0, 0], [image.shape[1], image.shape[0]]], dtype=np.int32)
         blob = cv.cvtColor(blob, cv.COLOR_BGR2RGB)
         blob = blob / 255. # [0, 1]
         return blob[np.newaxis, :, :, :], rotated_person_bbox, angle, rotation_matrix, pad_bias
+
+    def _refine_with_heatmap(self, landmarks, heatmap):
+        """用 64×64 热图对回归出的关键点做亚格校正。
+
+        只在一个 3×3 格窗口内做加权重心，并把位移夹在 2 格（约 8 个输入像素）以内：
+        热图与回归头不一致时（例如手脚被遮挡、热图峰跑到别处）宁可不改，避免把点带偏。
+        """
+        if heatmap is None:
+            return landmarks
+        hm = np.asarray(heatmap, dtype=np.float32)  # (64, 64, 39)
+        if hm.ndim != 3:
+            return landmarks
+        ratio = self.input_size[0] / hm.shape[1] if heatmap.shape else 4.0
+        cells_h, cells_w = hm.shape[0], hm.shape[1]
+        out = landmarks.copy()
+        count = min(len(landmarks), hm.shape[2])
+        for i in range(count):
+            x256, y256 = float(out[i, 0]), float(out[i, 1])
+            if not np.isfinite(x256) or not np.isfinite(y256):
+                continue
+            cx, cy = x256 / ratio - 0.5, y256 / ratio - 0.5
+            ix, iy = int(round(cx)), int(round(cy))
+            if not (0 <= ix < cells_w and 0 <= iy < cells_h):
+                continue
+            x0, x1 = max(0, ix - 1), min(cells_w, ix + 2)
+            y0, y1 = max(0, iy - 1), min(cells_h, iy + 2)
+            patch = 1.0 / (1.0 + np.exp(-hm[y0:y1, x0:x1, i]))
+            patch = np.clip(patch - float(patch.min()), 0.0, None)
+            total = float(patch.sum())
+            if total <= 1e-6:
+                continue
+            xs = np.arange(x0, x1, dtype=np.float32)
+            ys = np.arange(y0, y1, dtype=np.float32)
+            px = float((patch.sum(axis=0) * xs).sum() / total)
+            py = float((patch.sum(axis=1) * ys).sum() / total)
+            rx, ry = (px + 0.5) * ratio, (py + 0.5) * ratio
+            if abs(rx - x256) > 2 * ratio or abs(ry - y256) > 2 * ratio:
+                continue
+            weight = self.heatmap_refine
+            out[i, 0] = x256 * (1 - weight) + rx * weight
+            out[i, 1] = y256 * (1 - weight) + ry * weight
+        return out
 
     def infer(self, image, person, enlarge=None):
         h, w, _ = image.shape
@@ -115,8 +168,9 @@ class MPPose:
 
         # recover sigmoid score
         landmarks[:, 3:] = 1 / (1 + np.exp(-landmarks[:, 3:]))
-        # TODO: refine landmarks with heatmap. reference: https://github.com/tensorflow/tfjs-models/blob/master/pose-detection/src/blazepose_tfjs/detector.ts#L577-L582
         heatmap = heatmap[0]
+        if self.heatmap_refine > 0:
+            landmarks[:, :2] = self._refine_with_heatmap(landmarks[:, :2], heatmap)
 
         # transform coords back to the input coords
         wh_rotated_person_bbox = rotated_person_bbox[1] - rotated_person_bbox[0]

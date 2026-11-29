@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +44,9 @@ def _boost_worker_thread() -> None:
 
 
 class OnnxPoseEngine:
-    MASK_SIZE = 96
+    # 96 时全身 1/3 高度的人物只有约 30px 宽，放大到屏幕上是糊的，边缘毛刺会看成一圈光晕；
+    # 160 的 PNG 约 1.6~2KB/帧（30fps 约 50KB/s），换来的轮廓清晰度更高。
+    MASK_SIZE = int(os.getenv("DANCEMATE_MASK_SIZE", "160"))
     # 检测器连续扑空时允许沿用旧 ROI 的帧数（约 1/4 秒 @30fps）
     PERSON_HOLD_FRAMES = 8
     # 姿态模型失败后的「放大 ROI」补救倍数：半身/贴脸入镜时框太紧会判低置信

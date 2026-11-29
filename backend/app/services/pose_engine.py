@@ -289,16 +289,17 @@ class PoseStabilizer:
     HAND_JOINTS = frozenset((15, 16, 17, 18, 19, 20, 21, 22))
 
     # 三档平滑强度（DANCEMATE_POSE_SMOOTH）：
-    #   light（默认）：漂移帧不沿用、静止 alpha 0.85，静止跟随滞后约 5ms，快速动作几乎零延迟
+    #   light（默认）：不整帧冻结，改用 max_step 速度限幅（每帧最多走 0.16 归一化单位），
+    #                  静止 alpha 0.85；快速动作能跟上，又不会瞬移
     #   on（原默认） ：更稳，适合光线差、单人讲解场景，静止跟随滞后约 18ms
     #   off          ：只做单点钳制与丢帧补齐，完全不插值，适合调试或追求极致跟手
     _PRESETS = {
         "light": dict(jump=0.18, joint=0.5, max_drift=0, alpha_min=0.85, alpha_max=0.97,
-                      hand=0.8, hold=0.5),
+                      hand=0.8, hold=0.5, max_step=0.16),
         "on": dict(jump=0.14, joint=0.45, max_drift=1, alpha_min=0.68, alpha_max=0.95,
-                   hand=0.5, hold=0.6),
+                   hand=0.5, hold=0.6, max_step=0.0),
         "off": dict(jump=float("inf"), joint=float("inf"), max_drift=0, alpha_min=1.0,
-                    alpha_max=1.0, hand=1.0, hold=0.4),
+                    alpha_max=1.0, hand=1.0, hold=0.4, max_step=0.0),
     }
 
     def __init__(self, mode: str = POSE_SMOOTH) -> None:
@@ -313,6 +314,8 @@ class PoseStabilizer:
         self.alpha_max = preset["alpha_max"]
         self.hand_alpha_cap = preset["hand"]
         self.hold_seconds = preset["hold"]
+        # 每帧单点最大位移（归一化坐标）；0 表示不启用（走老的「整帧冻结」策略）
+        self.max_step = float(preset.get("max_step", 0.0))
         self._prev: Optional[List[List[float]]] = None
         self._hold_until = 0.0
         self._drift_streak = 0
@@ -372,7 +375,7 @@ class PoseStabilizer:
             return self._prev
 
         jump = self._median_jump(pose, self._prev)
-        if jump > self.jump_threshold and self._drift_streak < self.max_hold_drift:
+        if jump > self.jump_threshold and self.max_step <= 0 and self._drift_streak < self.max_hold_drift:
             # 异常漂移帧：剔除，沿用上一帧
             self._drift_streak += 1
             return self._prev
@@ -395,10 +398,20 @@ class PoseStabilizer:
                 continue
             # 手部点识别噪声大：无论快慢都压低平滑系数上限，抑制抽搐
             alpha_j = min(alpha, self.hand_alpha_cap) if i in self.HAND_JOINTS else alpha
+            nx = old[0] + (cur[0] - old[0]) * alpha_j
+            ny = old[1] + (cur[1] - old[1]) * alpha_j
+            if self.max_step > 0:
+                # 速度限幅：单帧位移封顶。快动作既不会被整帧丢弃（旧策略会冻结再跳），
+                # 也不会因为一次误识别直接瞬移到画面另一头（实测约 7~11% 的帧会触发跳跃阈值）。
+                sx, sy = nx - old[0], ny - old[1]
+                step = math.hypot(sx, sy)
+                if step > self.max_step:
+                    k = self.max_step / step
+                    nx, ny = old[0] + sx * k, old[1] + sy * k
             out.append(
                 [
-                    round(old[0] + (cur[0] - old[0]) * alpha_j, 4),
-                    round(old[1] + (cur[1] - old[1]) * alpha_j, 4),
+                    round(nx, 4),
+                    round(ny, 4),
                     round(old[2] + (cur[2] - old[2]) * alpha_j, 4),
                     cur[3],
                 ]

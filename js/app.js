@@ -1776,6 +1776,7 @@ const live = new LivePoseStream({
     state.livePoseRaw = pose;
     state.livePoseAt = performance.now();
     state.liveMask = mask ?? null;
+    state.liveMaskAt = mask ? performance.now() : 0;
     state.liveStale = Boolean(stale) && Boolean(pose);
     state.liveHeldMs = heldMs || 0;
     state.liveHoldMs = holdMs || 0;
@@ -1979,10 +1980,11 @@ function drawTeachOverlay() {
     const flippedLive = flipX(state.livePose);
 
     let liveRectNorm = null;
-    if (state.shadows && state.liveMask) {
+    const teachShadowMask = state.shadows ? freshLiveMask() : null;
+    if (teachShadowMask) {
       const shadowRect = mapShadowRect(flippedLive, liveRect, frame.pose, rect);
       if (shadowRect) {
-        drawShadow(ctx, state.liveMask, shadowRect, '#00e5a0', livePoseAlpha(0.3), true);
+        drawShadow(ctx, teachShadowMask, shadowRect, '#00e5a0', livePoseAlpha(0.3), true);
         liveRectNorm = {
           x: (shadowRect.x - rect.x) / rect.w,
           y: (shadowRect.y - rect.y) / rect.h,
@@ -2677,6 +2679,16 @@ function livePoseAlpha(base) {
   return base * (1 - (progress - LIVE_STALE_SOLID) / (1 - LIVE_STALE_SOLID));
 }
 
+/* 阴影只在「跟上当前画面」时才画：掩码是异步解码的，一旦 WS 卡顿或丢帧，
+   旧掩码会留在屏幕上变成一块和人对不上的绿影（看起来像阴影比人大一圈）。 */
+const LIVE_MASK_MAX_AGE = 140;
+
+function freshLiveMask() {
+  if (!state.liveMask) return null;
+  if (!state.liveMaskAt) return state.liveMask;
+  return performance.now() - state.liveMaskAt <= LIVE_MASK_MAX_AGE ? state.liveMask : null;
+}
+
 /* 叠加层自检：主线程被绘制吃满时，摄像头抓帧（toBlob 回调）会被拖到 100ms 以上，
    表现就是「骨骼很慢」。这里实测每帧绘制耗时、rAF 帧率和长任务，自适应降倍率，
    并把数字交给 live.js 报给服务端（/api/perf）。 */
@@ -3025,8 +3037,9 @@ function replayCamLoop() {
 
   note.hidden = true;
   const rect = fitRect(width, height, video.videoWidth, video.videoHeight);
-  if (state.shadows && state.liveMask) {
-    drawShadow(ctx, state.liveMask, rect, '#00e5a0', livePoseAlpha(0.3));
+  const shadowMask = state.shadows ? freshLiveMask() : null;
+  if (shadowMask) {
+    drawShadow(ctx, shadowMask, rect, '#00e5a0', livePoseAlpha(0.3));
   }
   drawPose(ctx, state.livePose, rect, {
     color: '#00e5a0',

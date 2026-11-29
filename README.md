@@ -123,13 +123,14 @@ python run.py
 | 推理后端 | 默认 `POSE_BACKEND=onnx` + `ORT_PROVIDER=dml`，姿态推理独立显卡独占 GPU；ONNX 姿态网络单帧实测 3.2ms（256×256），整帧含解码/掩码约 9–18ms |
 | 显式选卡 | `DANCEMATE_DML_DEVICE` 按厂商或适配器号绑定独显（双显卡笔记本默认可能落到核显，核显慢约 8 倍）；启动日志与 `/api/perf` 可查实际设备 |
 | 线程优先级 | Windows 上推理线程提到 `ABOVE_NORMAL`，减少被编码/音频线程抢占的长尾 |
-| 平滑档位 | `DANCEMATE_POSE_SMOOTH=light`（默认）漂移帧不沿用、静止跟随滞后约 5ms；`on` 更稳，`off` 只去噪不插值 |
+| 平滑档位 | `DANCEMATE_POSE_SMOOTH=light`（默认）不整帧冻结，改用每帧最多 0.16 的位移限幅（快动作跟得上、也不瞬移）；`on` 更稳，`off` 只去噪不插值 |
+| 关键点精度 | 预处理放大用 `INTER_CUBIC`（384 长边采集时中位误差 1.47px，`INTER_AREA` 是 1.72px）；热图精修实测更差，默认关闭 |
 | 资源分工 | whisper 识别、Kokoro 合成、Ollama 意图解析全在 CPU，语音负载不抢 GPU，骨架帧率不受播报影响 |
 | 语音限线程 | `DANCEMATE_VOICE_THREADS` / `DANCEMATE_TTS_THREADS` / `DANCEMATE_OLLAMA_NUM_THREAD` 限制后台线程数，4 核机器上不把 CPU 占满 |
 | 暗光回退 | ONNX 无跨帧跟踪，暗光丢帧高于 MediaPipe（322 帧实测 38% vs 12%）；稳定器补帧 + 前端渐隐缓解，想更稳可临时设 `mediapipe` |
 | 轻量模型 | `POSE_MODEL_COMPLEXITY=0`（Lite）；采集保持摄像头原始比例、长边压到 480，JPEG q=0.55 |
 | 阴影复用 | 默认 `MASK_BACKEND=blazepose`：人物掩码直接取姿态模型的分割输出，不再多跑一路 YOLO |
-| 端上绘制 | 服务端只回 33 个关键点 + 96×96 掩码，骨架与阴影由 Canvas 绘制 |
+| 端上绘制 | 服务端只回 33 个关键点 + 160×160 掩码（`DANCEMATE_MASK_SIZE` 可调），骨架与阴影由 Canvas 绘制；阴影只在掩码 140ms 内新鲜时绘制，避免旧掩码挂成一块对不上的绿影 |
 | 关闭心跳 | 启动参数 `ws_ping_interval=None`，减少控制帧干扰 |
 
 界面右上角会显示 `延时 xx ms · 推理 xx ms`（RTT 为端到端往返）；打开设置里的「性能面板」
@@ -432,6 +433,7 @@ WebSocket 协议：
 | `DANCEMATE_DML_DEVICE` | auto | DirectML 绑哪块卡：auto / nvidia\|amd\|intel / 适配器号（如 1） |
 | `DANCEMATE_POSE_SMOOTH` | light | 骨架平滑档位：light（跟手）/ on（更稳）/ off（不插值） |
 | `DANCEMATE_POSE_PRIORITY` | 1 | 0 关闭推理线程优先级提升（仅 Windows） |
+| `DANCEMATE_MASK_SIZE` | 160 | 回给前端的阴影掩码边长（像素）；调大轮廓更清晰、带宽更大，96 时边缘会糊成一圈光晕 |
 | `DANCEMATE_VOICE_THREADS` | CPU 核数一半 | Whisper 的 CPU 线程数 |
 | `DANCEMATE_TTS_THREADS` | 2 | Kokoro 合成的 ONNX 线程数 |
 | `DANCEMATE_OLLAMA_NUM_THREAD` | CPU 核数一半 | Ollama 意图解析的 CPU 线程数 |
