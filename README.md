@@ -113,6 +113,8 @@ python run.py
 |------|------|
 | 2 帧在途 | 前端最多同时有 2 帧未回包，吞吐不再被单次往返卡死，端到端延时仍只有一帧左右 |
 | 抓帧同步 | `requestVideoFrameCallback` 等到摄像头出新帧才抓图，不重复发同一帧；顺带测出摄像头自身出帧延迟 |
+| 编码离线程 | JPEG 编码放在 `js/encode-worker.js`（Web Worker + `OffscreenCanvas` + `transferToImageBitmap` 零拷贝），主线程只剩一次 `drawImage`；不支持时自动退回主线程 `toBlob`，`/api/perf` 的 `client.worker` / `encoder_note` 可查走的哪条路 |
+| 后台不抓帧 | 标签页切到后台时暂停采集，不再空转 CPU/GPU，切回来立刻恢复 |
 | 服务端丢帧 | 新帧到达时若上一帧仍在推理，直接丢弃，链路始终处理最新画面 |
 | 推理串行 | 每个 MediaPipe 实例固定单线程执行器，避免实例并发不安全与 CPU 抢占 |
 | 推理后端 | 默认 `POSE_BACKEND=onnx` + `ORT_PROVIDER=dml`，姿态推理独立显卡独占 GPU；ONNX 姿态网络单帧实测 3.2ms（256×256），整帧含解码/掩码约 9–18ms |

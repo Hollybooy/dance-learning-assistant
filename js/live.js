@@ -2,6 +2,7 @@
  * 实时跟练链路：摄像头 → JPEG 帧 → WebSocket → 服务端骨架 → 回包。
  *
  * 低延时设计：
+ *  - JPEG 编码放进 Worker（js/encode-worker.js + OffscreenCanvas），主线程只做 drawImage；
  *  - 端上只保留少量帧在途：收到回包才释放名额，绝不堆积；
  *  - 采集长边压到 480、JPEG q=0.55（姿态模型输入只有 256x256，再大都是浪费编码时间）；
  *  - 抓帧保持摄像头原始比例、不做裁切：后端的归一化坐标直接对应整幅视频，
@@ -37,6 +38,9 @@ const MAX_IN_FLIGHT_BURST = 3;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Worker 编码超时：超过这个值说明 Worker 没起来/被挂起了，退回主线程 toBlob
+const ENCODE_TIMEOUT_MS = 3000;
+
 export class LivePoseStream {
   constructor({ video, onPose, onStatus, onRecordState }) {
     this.video = video;
@@ -63,6 +67,16 @@ export class LivePoseStream {
       alpha: false,
       willReadFrequently: Boolean(window.__dmLowGpu),
     });
+    // Worker 编码（离线线程）：可用时主线程只保留 drawImage，编码不再卡渲染
+    this._encoder = null;
+    this._encoderTried = false;
+    this._encoderRetryAt = 0;
+    this._encoderReason = '';
+    this._workerEncode = false;
+    this._encodeSeq = 0;
+    this._encodeWaiters = new Map();
+    this._offscreen = null;
+    this._offCtx = null;
     this._loopRunning = false;
     // 每 2 秒把浏览器侧的真实数字报给服务端（/api/perf 可查）：
     // 骨架"慢"到底慢在采集、编码还是相机，光看服务端指标是分辨不出来的
@@ -101,6 +115,7 @@ export class LivePoseStream {
     this._stopStats();
     this._resetSlots();
     this._closeSocket();
+    this._shutdownEncoder();
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;
@@ -356,6 +371,9 @@ export class LivePoseStream {
             wait_ms: Number((this._waitMs || 0).toFixed(1)),
             draw_ms: Number((this._drawMs || 0).toFixed(1)),
             encode_ms: Number((this._encodeMs || 0).toFixed(1)),
+            // 编码是否在 Worker 里跑：true 表示这几毫秒不占用主线程
+            worker: this._workerEncode,
+            encoder_note: this._encoderReason || '',
             // 抓帧时刻到现在：含编码 + 发送 + 服务端 + 回包 + 浏览器解析
             frame_age_ms: this._lastGrabAt ? Number((now - this._lastGrabAt).toFixed(1)) : null,
             camera_ms: this._cameraMs ? Number(this._cameraMs.toFixed(1)) : null,
@@ -380,6 +398,11 @@ export class LivePoseStream {
     while (this._loopRunning) {
       if (!this.running || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
         await sleep(60);
+        continue;
+      }
+      if (document.hidden) {
+        // 切到别的标签页时别继续抓帧：白白占 CPU/GPU，回包也没人看
+        await sleep(250);
         continue;
       }
       if (this.video.readyState < 2 || !this.video.videoWidth) {
@@ -491,23 +514,169 @@ export class LivePoseStream {
     const scale = Math.min(1, longSide / Math.max(vw, vh));
     const cw = Math.max(2, Math.round(vw * scale));
     const ch = Math.max(2, Math.round(vh * scale));
+
+    const drawStart = performance.now();
+    let blob = null;
+    if (this._ensureEncoder()) {
+      if (this._offscreen.width !== cw || this._offscreen.height !== ch) {
+        this._offscreen.width = cw;
+        this._offscreen.height = ch;
+      }
+      this._offCtx.drawImage(video, 0, 0, cw, ch);
+      this._drawMs = performance.now() - drawStart;
+      this._lastGrabAt = performance.now();
+      // transferToImageBitmap 是零拷贝转移：画布内容直接交给 Worker，主线程不再碰像素
+      const bitmap = this._offscreen.transferToImageBitmap();
+      blob = await this._encodeInWorker(bitmap);
+      if (!blob) blob = await this._encodeOnCanvas(video, cw, ch);
+    } else {
+      blob = await this._encodeOnCanvas(video, cw, ch, drawStart);
+    }
+    if (!blob) return null;
+    this._statsFrames += 1;
+    return blob;
+  }
+
+  /** 主线程兜底：drawImage + toBlob（Worker 不可用或超时时走这里）。 */
+  async _encodeOnCanvas(video, cw, ch, drawStarted) {
     if (this._canvas.width !== cw || this._canvas.height !== ch) {
       this._canvas.width = cw;
       this._canvas.height = ch;
     }
-
-    const drawStart = performance.now();
+    const drawStart = drawStarted ?? performance.now();
     this._ctx.drawImage(video, 0, 0, cw, ch);
     this._drawMs = performance.now() - drawStart;
     this._lastGrabAt = performance.now();
-
     const encodeStart = performance.now();
     const blob = await new Promise((resolve) => {
       this._canvas.toBlob((b) => resolve(b), 'image/jpeg', JPEG_QUALITY);
     });
     this._encodeMs = performance.now() - encodeStart;
-    this._statsFrames += 1;
+    this._workerEncode = false;
     return blob;
+  }
+
+  /**
+   * 建 Worker 编码器。不可用（老浏览器/Worker 起不来）时返回 null，
+   * 并在 `_encoderReason` 里留下原因，方便 /api/perf 排查。
+   */
+  _ensureEncoder() {
+    if (this._encoder) return this._encoder;
+    if (this._encoderTried) {
+      // 兼容性不支持就别再试了；超时 / Worker 报错这类偶发问题，30 秒后允许重来一次
+      if (!this._encoderRetryAt || performance.now() < this._encoderRetryAt) return null;
+    }
+    this._encoderTried = true;
+    try {
+      if (typeof Worker !== 'function' || typeof OffscreenCanvas === 'undefined') {
+        this._encoderReason = 'browser-unsupported';
+        return null;
+      }
+      if (typeof OffscreenCanvas.prototype.transferToImageBitmap !== 'function') {
+        this._encoderReason = 'no-transferToImageBitmap';
+        return null;
+      }
+      this._offscreen = new OffscreenCanvas(2, 2);
+      this._offCtx = this._offscreen.getContext('2d', { alpha: false });
+      if (!this._offCtx) {
+        this._encoderReason = 'no-offscreen-2d';
+        this._offscreen = null;
+        return null;
+      }
+      const worker = new Worker(new URL('./encode-worker.js', import.meta.url), { type: 'module' });
+      worker.onmessage = (event) => {
+        const { id, blob, error } = event.data || {};
+        const waiter = this._encodeWaiters.get(id);
+        if (!waiter) return;
+        this._encodeWaiters.delete(id);
+        if (error) {
+          this._disableEncoder(`encode-error: ${error}`);
+          waiter(null);
+          return;
+        }
+        waiter(blob);
+      };
+      worker.onerror = (event) => {
+        this._disableEncoder(`worker-error: ${event?.message || 'unknown'}`);
+        for (const waiter of this._encodeWaiters.values()) waiter(null);
+        this._encodeWaiters.clear();
+      };
+      this._encoder = worker;
+      return worker;
+    } catch (error) {
+      this._disableEncoder(String((error && error.message) || error));
+      return null;
+    }
+  }
+
+  _disableEncoder(reason) {
+    this._encoderReason = String(reason || 'unknown');
+    this._workerEncode = false;
+    this._encoderRetryAt = performance.now() + 30000;
+    if (this._encoder) {
+      try {
+        this._encoder.terminate();
+      } catch {
+        /* 已经没了 */
+      }
+    }
+    this._encoder = null;
+    this._offscreen = null;
+    this._offCtx = null;
+  }
+
+  /** 停流时彻底收工：Worker 停掉、还在等的编码请求直接判失败（调用方会退回主线程或丢弃）。 */
+  _shutdownEncoder() {
+    if (this._encoder) {
+      try {
+        this._encoder.terminate();
+      } catch {
+        /* 已经没了 */
+      }
+    }
+    this._encoder = null;
+    this._offscreen = null;
+    this._offCtx = null;
+    for (const [, done] of this._encodeWaiters) done(null);
+    this._encodeWaiters.clear();
+  }
+
+  /** 把画布交给 Worker 编码；超时或失败返回 null，由调用方退回主线程。 */
+  _encodeInWorker(bitmap) {
+    const worker = this._encoder;
+    if (!worker) {
+      try {
+        bitmap.close();
+      } catch {
+        /* 忽略 */
+      }
+      return Promise.resolve(null);
+    }
+    const id = ++this._encodeSeq;
+    const started = performance.now();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this._encodeWaiters.delete(id)) return; // 已被 _shutdownEncoder 收走
+        this._disableEncoder('encode-timeout');
+        resolve(null);
+      }, ENCODE_TIMEOUT_MS);
+      this._encodeWaiters.set(id, (blob) => {
+        clearTimeout(timer);
+        if (blob) {
+          this._encodeMs = performance.now() - started;
+          this._workerEncode = true;
+        }
+        resolve(blob);
+      });
+      try {
+        worker.postMessage({ id, bitmap, quality: JPEG_QUALITY }, [bitmap]);
+      } catch (error) {
+        clearTimeout(timer);
+        this._encodeWaiters.delete(id);
+        this._disableEncoder(String((error && error.message) || error));
+        resolve(null);
+      }
+    });
   }
 
   sendRecordStart(meta) {
