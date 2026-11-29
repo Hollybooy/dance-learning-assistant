@@ -27,6 +27,12 @@ const FACE_JOINTS = [0, 2, 5, 7, 8, 9, 10];
 // 0.15 以下才真当不可见；0.15~0.3 之间的点淡画，骨架保持连贯。
 const MIN_VISIBILITY = 0.15;
 const WEAK_VISIBILITY = 0.05;
+// 0.22 以上算"实"：0.05~0.22 之间线性过渡，权重连续变化而不是 0/0.5/1 三档跳变。
+const STRONG_VISIBILITY = 0.22;
+// visibility 的时间平滑系数。模型的可见度是逐帧独立的，同一关节会在阈值附近
+// 来回抖（实测某会话每 2 帧就有一个关节闪烁一次），硬阈值画出来就是"骨架闪"。
+// 0.35 大约相当于 3 帧的滑动平均：噪声被压平，真消失时仍然 3~4 帧内淡出。
+const VISIBILITY_SMOOTH = 0.35;
 // 腿/髋被画面裁掉时，模型仍会给出画面外的坐标（ONNX 版可见度恒为 1），
 // 直接连线会甩出几条出画面的长线，看着像"识别坏了"。超出画面太多的点不画。
 const FRAME_MARGIN = 0.02;
@@ -42,12 +48,16 @@ function inFrame(point) {
   );
 }
 
-/** 连线强度：1=可靠、0.5=可见度偏低（淡画）、0=不画。 */
+/**
+ * 连线强度：0~1 连续值。可见度越高越实，不再分成 0/0.5/1 三档——
+ * 三档在阈值附近抖动时会让整条线段忽明忽暗，是"骨架闪"的主要来源。
+ */
 function strength(point) {
   if (!point || !inFrame(point)) return 0;
   const v = point[3] ?? 1;
-  if (v < WEAK_VISIBILITY) return 0;
-  return v >= MIN_VISIBILITY ? 1 : 0.5;
+  if (v <= WEAK_VISIBILITY) return 0;
+  const t = Math.min(1, (v - WEAK_VISIBILITY) / (STRONG_VISIBILITY - WEAK_VISIBILITY));
+  return t * t * (3 - 2 * t);
 }
 
 function onScreen(point) {
@@ -108,7 +118,8 @@ export function fitRect(width, height, mediaWidth, mediaHeight) {
  *
  * 服务端大约 20~25fps 才回一次结果，直接画会一顿一顿；
  * 绘制循环是 60fps，每帧只挪一部分距离，人眼看到的就是连续运动。
- * visibility 直接跟最新的走，避免关节忽明忽暗。
+ * 坐标按 factor 插值；visibility 走更慢的 VISIBILITY_SMOOTH——
+ * 位置要跟手，可见度不能跟抖动（否则关节会一闪一闪）。
  */
 export function smoothPose(previous, next, factor = 0.5) {
   if (!next) return null;
@@ -129,11 +140,18 @@ export function smoothPose(previous, next, factor = 0.5) {
         from[0] + (to[0] - from[0]) * blend,
         from[1] + (to[1] - from[1]) * blend,
         from[2] + (to[2] - from[2]) * blend,
-        to[3] ?? from[3],
+        smoothVisibility(from[3], to[3]),
       ];
     }
   }
   return out;
+}
+
+/** visibility 的时间平滑：两端都缺失时返回 undefined，交由调用方兜底。 */
+function smoothVisibility(from, to) {
+  if (from === undefined || from === null) return to;
+  if (to === undefined || to === null) return from;
+  return from + (to - from) * VISIBILITY_SMOOTH;
 }
 
 export function drawPose(ctx, pose, rect, options = {}) {
@@ -166,11 +184,12 @@ export function drawPose(ctx, pose, rect, options = {}) {
   for (const [a, b] of CONNECTIONS) {
     const sa = strength(pose[a]);
     const sb = strength(pose[b]);
-    // 一端可靠、另一端可见度偏低时仍然连上（淡一点），避免整条腿/手凭空断掉
+    // 一端可靠、另一端可见度偏低时仍然连上（淡一点），避免整条腿/手凭空断掉。
+    // 权重取两端较小值：可见度连续变化时线段随之淡入淡出，而不是闪一下消失。
     if (!sa || !sb) continue;
     const [ax, ay] = toXY(pose[a]);
     const [bx, by] = toXY(pose[b]);
-    ctx.globalAlpha = alpha * (sa === 1 && sb === 1 ? 1 : 0.5);
+    ctx.globalAlpha = alpha * Math.min(sa, sb);
     ctx.beginPath();
     ctx.moveTo(ax, ay);
     ctx.lineTo(bx, by);
@@ -182,15 +201,18 @@ export function drawPose(ctx, pose, rect, options = {}) {
   const neck = neckPoint(pose);
   if (neck) {
     const [nx, ny] = toXY(neck);
+    const neckAlpha = alpha * Math.min(strength(pose[11]), strength(pose[12]));
     for (const shoulder of [11, 12]) {
       const p = pose[shoulder];
       if (!onScreen(p)) continue;
       const [sx, sy] = toXY(p);
+      ctx.globalAlpha = neckAlpha;
       ctx.beginPath();
       ctx.moveTo(nx, ny);
       ctx.lineTo(sx, sy);
       ctx.stroke();
     }
+    ctx.globalAlpha = alpha;
   }
 
   // 头部：脖子连到头心，头顶不再空一块
@@ -199,10 +221,12 @@ export function drawPose(ctx, pose, rect, options = {}) {
     const [hx, hy] = toXY(head);
     if (neck) {
       const [nx, ny] = toXY(neck);
+      ctx.globalAlpha = alpha * strength(head);
       ctx.beginPath();
       ctx.moveTo(nx, ny);
       ctx.lineTo(hx, hy);
       ctx.stroke();
+      ctx.globalAlpha = alpha;
     }
   }
 
@@ -216,17 +240,17 @@ export function drawPose(ctx, pose, rect, options = {}) {
       const [x, y] = toXY(pose[index]);
       // 手腕/脚踝以外的末端小点（手指、脚跟、脚尖）画小一号，避免糊成一团
       const small = index >= 17 && index <= 22 || index >= 29;
-      ctx.globalAlpha = alpha * jointAlpha * (s === 1 ? 1 : 0.55);
+      ctx.globalAlpha = alpha * jointAlpha * s;
       ctx.beginPath();
       ctx.arc(x, y, lineWidth * (small ? 0.85 : 1.1), 0, Math.PI * 2);
       ctx.fill();
     }
     // 面部只落几个小点：给"头在哪里"一个参照，不喧宾夺主
-    ctx.globalAlpha = alpha * jointAlpha * 0.55;
     for (const index of FACE_JOINTS) {
       const s = strength(pose[index]);
       if (!s) continue;
       const [x, y] = toXY(pose[index]);
+      ctx.globalAlpha = alpha * jointAlpha * 0.55 * s;
       ctx.beginPath();
       ctx.arc(x, y, lineWidth * 0.5, 0, Math.PI * 2);
       ctx.fill();
