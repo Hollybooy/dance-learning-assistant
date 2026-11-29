@@ -216,6 +216,35 @@ ollama pull qwen2.5:0.5b-instruct     # 约 400MB，默认
 > 再 `ollama create qwen2.5:1.5b-instruct -f Modelfile` 即可（模板/系统提示可从 registry 同 tag 的
 > `application/vnd.ollama.image.template` / `...system` 层取）。0.5B 同理，体积约 400MB，直连也在可接受范围。
 
+### 让 Ollama 常驻（每条指令少等 1~2 秒）
+
+`ollama serve` 默认在模型空闲 5 分钟后就把它卸载，下一条指令要重新加载权重，体感就是「说完要等一下」。
+仓库里有两个脚本把这件事固定下来：
+
+```powershell
+# 装 Ollama（免管理员，解压到 %LOCALAPPDATA%\Programs\Ollama，注册开机自启，并拉 qwen2.5:0.5b-instruct）
+powershell -ExecutionPolicy Bypass -File tools\install-ollama.ps1
+# 已经手动下好 zip 的，跳过下载：
+#   ... -File tools\install-ollama.ps1 -Zip D:\下载\ollama-windows-amd64.zip
+
+# 只拉服务（开机自启跑的就是它；没装 Ollama 时静默退出，不弹窗）
+powershell -ExecutionPolicy Bypass -File tools\start-ollama.ps1
+```
+
+做了什么：
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| `OLLAMA_KEEP_ALIVE` | `15m` | 写在用户环境变量里，服务端默认值也是 15m；后端每次请求还会再带一遍 |
+| `OLLAMA_HOST` | `127.0.0.1:11434` | 只监听本机 |
+| 开机自启 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `DanceMate-Ollama` | 不需要管理员权限；删掉这个键即可取消 |
+| 日志 | `%TEMP%\dancemate-ollama.log`、`dancemate-ollama.out/.err` | 启动失败先看这里 |
+| 预热 | `start-ollama.ps1` 启动后会发一条 `num_predict=1` 的请求 | 让模型立刻按 15m 驻留，第一条真实指令不用等加载 |
+
+> 顺序建议：先 `install-ollama.ps1`（含 `ollama pull 0.5b`），再重启一次后端；
+> 之后开机时自启脚本会把 `ollama serve` 拉起来并预热。想换 1.5B：
+> `setx DANCEMATE_OLLAMA_MODEL qwen2.5:1.5b-instruct` 然后重启服务。
+
 可用指令：
 
 | 类别 | 说法示例 |
