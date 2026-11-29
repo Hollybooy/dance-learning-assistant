@@ -48,6 +48,10 @@ class OnnxPoseEngine:
     PERSON_HOLD_FRAMES = 8
     # 姿态模型失败后的「放大 ROI」补救倍数：半身/贴脸入镜时框太紧会判低置信
     RESCUE_ENLARGE = (1.35, 1.65)
+    # 中间帧沿用缓存的 ROI 时，若姿态模型已经连续失败几帧，说明 ROI 跟不上动作或人已经
+    # 挪位了——先按比例放宽再送进模型（放宽几乎零成本，等比普通重检出更省）
+    ROI_EXPAND_AFTER_MISSES = 3
+    ROI_EXPAND_FACTOR = 1.18
 
     def __init__(
         self,
@@ -82,6 +86,7 @@ class OnnxPoseEngine:
         self._person_hold = 0
         self._detect_misses = 0
         self._rescue_hits = 0
+        self._pose_miss_streak = 0
         self._miss_frames = 0
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
@@ -132,10 +137,34 @@ class OnnxPoseEngine:
         ok, buffer = cv2.imencode(".png", rgba)
         return buffer.tobytes() if ok else None
 
+    @classmethod
+    def _expand_box(cls, box: np.ndarray, shape: tuple) -> np.ndarray:
+        """把人体框按比例放宽并裁回画面内，其余字段（分数等）原样保留。
+
+        缓存的 ROI 是「上一帧人在这里」的结论；人一转身、伸手、往前走半步，
+        姿态模型就会因为框太紧而判低置信。放宽 18% 恰好把手臂/头部余量补回来，
+        又不会把背景里的第二个人圈进来（实测放大到 1.4 倍时框内会混入旁人，
+        可见肩宽估计反而变差）。
+        """
+        height, width = shape[:2]
+        x1, y1, x2, y2 = (float(v) for v in box[:4])
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        half_w = (x2 - x1) * cls.ROI_EXPAND_FACTOR / 2.0
+        half_h = (y2 - y1) * cls.ROI_EXPAND_FACTOR / 2.0
+        widened = np.array(box, dtype=np.float32, copy=True)
+        widened[0] = max(0.0, cx - half_w)
+        widened[1] = max(0.0, cy - half_h)
+        widened[2] = min(float(width - 1), cx + half_w)
+        widened[3] = min(float(height - 1), cy + half_h)
+        return widened
+
     def _detect_person(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
         # 检测器比姿态模型更贵，中间帧沿用上一帧的 ROI；丢人时立即重检
         if self._person is not None and self._since_detect < self._detect_interval:
             self._since_detect += 1
+            if self._pose_miss_streak >= self.ROI_EXPAND_AFTER_MISSES:
+                # 连续失败说明缓存 ROI 已经不准了：先放宽再试，别急着丢整帧
+                return self._expand_box(self._person, frame_bgr.shape)
             return self._person
         persons = self._det.infer(frame_bgr)
         self._since_detect = 0
@@ -219,12 +248,14 @@ class OnnxPoseEngine:
             self._since_detect = 0
         if result is None:
             self._pose_misses += 1
+            self._pose_miss_streak += 1
             self._mask_misses += 1
             if self._mask_misses >= 6:
                 self._reset_mask()
             return None, self._mask_png
         self._mask_misses = 0
         self._pose_misses = 0
+        self._pose_miss_streak = 0
         _bbox, landmarks, _world, mask, _heatmap, _conf = result
         # 模型输出 39 点：前 33 个是关键点（0–32，含鼻子/耳朵/脚踝/脚尖），
         # 后 6 个是辅助点（见 mp_pose._postprocess 注释）。裁掉尾部辅助点即可，
@@ -278,6 +309,7 @@ class OnnxPoseEngine:
         self._since_detect = 0
         self._person_hold = 0
         self._pose_misses = 0
+        self._pose_miss_streak = 0
         self._reset_mask()
 
     def info(self) -> dict:

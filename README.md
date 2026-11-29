@@ -107,6 +107,9 @@ python run.py
 | `#/correct/:id` | 纠错回放 | 逐帧回放 + 练习骨架 + **映射到人物身上的教学轮廓** + 跟随度曲线 |
 | `#/about` `#/profile` | 关于 / 个人中心 | 项目说明；头像、学习记录、好友、设置（本地存储，不涉后端） |
 
+前端分层（`js/core` / `js/voice` / 业务视图各自负责什么、依赖方向、实时链路的数据流）见
+[`docs/前端架构.md`](docs/前端架构.md)。改代码前先确认改动落在哪一层。
+
 ## 低延时设计（第二页）
 
 | 措施 | 说明 |
@@ -164,9 +167,11 @@ python run.py
 **为什么以前经常"看不到腿和手"**：ONNX 版姿态模型对膝/踝/手指的 `visibility` 常年偏低（实测膝盖 11%、
 脚踝 12%、手 8% 的帧低于 0.3），而前端原先以 0.3 为硬门槛、且连线要求两端都过门槛——于是整条腿或整只手
 会被一次性剪掉，约 1/4 的帧至少缺一段。现在前端门槛降到 `MIN_VISIBILITY = 0.15`，0.15~0.3 的点以半透明
-淡画，线段不再整段消失。服务端同时补了两层兜底：检测器扑空时最多沿用旧 ROI 8 帧
+淡画，线段不再整段消失。服务端同时补了三层兜底：检测器扑空时最多沿用旧 ROI 8 帧
 （`PERSON_HOLD_FRAMES`），姿态模型判低置信时按 1.35×/1.65× 放大 ROI 重试（`RESCUE_ENLARGE`，
-实测能救回约 15% 的帧、把检出率从 0.85 拉到 1.0）。`/api/perf` 的 `pose.hit_rate` /
+实测能救回约 15% 的帧、把检出率从 0.85 拉到 1.0），姿态连续失败 3 帧后把缓存的 ROI 放宽 18%
+再送进模型（`ROI_EXPAND_AFTER_MISSES` / `ROI_EXPAND_FACTOR`，走位、转身、大摆臂时比"沿用固定框"
+更跟得上，代价只是零成本的坐标缩放）。`/api/perf` 的 `pose.hit_rate` /
 `rescue_hits` / `detect_misses` 可以直接看这些兜底是否在生效。
 
 教学画面左下角的 `重合 xx%` 是**教学剪影与你剪影的 IoU 重合度**：你的掩码先做水平翻转、
@@ -253,11 +258,20 @@ dance-learning-assistant/
 ├── css/style.css
 ├── js/
 │   ├── app.js        # 页面主逻辑（路由 / 课程 / 跟练 / 回放 / 个人中心）
+│   ├── core/         # 与业务无关的基础设施（见 docs/前端架构.md）
+│   │   ├── dom.js        # $ / $$ / sleep / escapeHtml
+│   │   ├── format.js     # 时间格式化
+│   │   ├── storage.js    # localStorage 容错读写
+│   │   ├── toast.js      # 轻提示 + 加载遮罩
+│   │   ├── gpu.js        # 渲染档位探测（软件光栅化时降级）
+│   │   └── perf-hud.js   # 性能面板埋点
+│   ├── voice/coach-voice.js  # 小教练播报（气泡 + TTS + 音色挑选）
 │   ├── api.js        # 后端接口
 │   ├── config.js     # API base 注入（同源 或 dev.py 代理）
 │   ├── catalog.js    # 内置课程目录 + 前端虚拟切片
 │   ├── pose.js       # 骨架绘制 + 轮廓映射 + IoU 用的掩码工具
 │   ├── live.js       # 低延时 WebSocket 实时链路
+│   ├── encode-worker.js # Worker 里用 OffscreenCanvas 编码 JPEG
 │   └── replay.js     # 回放播放器
 ├── assets/media/     # 内置课程视频、封面、首屏配图（离线可用）
 ├── dev.py            # 前端开发服务器（自动刷新 + /api 代理）

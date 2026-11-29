@@ -27,39 +27,33 @@ import {
 import { LivePoseStream } from './live.js';
 import { ReplayPlayer } from './replay.js';
 
-const $ = (id) => document.getElementById(id);
-const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+import { $, $$, sleep, escapeHtml } from './core/dom.js';
+import { formatTime, formatDate } from './core/format.js';
+import { readJson, writeJson, readFlag, writeFlag } from './core/storage.js';
+import { toast, showLoader, setLoaderText, hideLoader } from './core/toast.js';
+import { LOW_GPU, applyRenderTier } from './core/gpu.js';
+import {
+  perf,
+  configurePerfHud,
+  syncPerfHud,
+  initPerfHud,
+  startTeachFps,
+  stopTeachFps,
+} from './core/perf-hud.js';
+import {
+  configureCoachVoice,
+  showCoachTip,
+  hideCoachTip,
+  speakText,
+  speakCoachTip,
+  stopCoachVoice,
+} from './voice/coach-voice.js';
 
 /* ------------------------------------------------------------- 渲染档位 */
 
-/**
- * 检测浏览器是不是在用「软件光栅化」跑（显卡加速没生效）。
- *
- * 实测：这台机器上 Edge 落到 ANGLE + "Microsoft Basic Render Driver"（WARP 软件光栅化），
- * 练习页有 9 层 backdrop-filter 盖在正在播放的视频上——每帧都要在 CPU 上重做一次
- * 全区域高斯模糊，rAF 从 60fps 掉到 12fps，连摄像头抓帧的 toBlob 都被拖到 1 秒
- * （抓帧只剩 1fps，录出来就是幻灯片）。检测到软件渲染就降级：关掉模糊、压叠加层倍率、
- * 降低上传图尺寸，代价只是界面少一点毛玻璃。
- */
-const LOW_GPU = (() => {
-  try {
-    const probe = document.createElement('canvas');
-    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
-    if (!gl) return true; // 连 WebGL 都拿不到，必然是软件路径
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
-    return /swiftshader|basic render driver|llvmpipe|software (rasterizer|adapter)|microsoft basic/i.test(name);
-  } catch {
-    return false;
-  }
-})();
-
-if (LOW_GPU) {
-  document.documentElement.classList.add('is-lowgpu');
-  // 供 live.js 读取：软件渲染时上传图降到 384 长边，读回与编码都省一半
-  window.__dmLowGpu = true;
-}
+// 软件渲染时给 <html> 加 .is-lowgpu 并设 window.__dmLowGpu（live.js 据此降档），
+// 检测逻辑与理由见 core/gpu.js
+applyRenderTier();
 
 const FAV_KEY = 'danceplus_favorites_v1';
 const USER_KEY = 'danceplus_user_v1';
@@ -142,68 +136,16 @@ const shell = $('app-shell');
 const main = $('app-main');
 
 /* ------------------------------------------------------------------ 基础工具 */
-
-function escapeHtml(value) {
-  return String(value ?? '').replace(
-    /[&<>"']/g,
-    (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]
-  );
-}
-
-function formatTime(seconds) {
-  const total = Math.max(0, Math.floor(seconds || 0));
-  const m = String(Math.floor(total / 60)).padStart(2, '0');
-  const s = String(total % 60).padStart(2, '0');
-  return `${m}:${s}`;
-}
-
-function formatDate(iso) {
-  if (!iso) return '';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function toast(message, type = 'info') {
-  const stack = $('toast-stack');
-  const item = document.createElement('div');
-  item.className = `toast${type === 'error' ? ' is-error' : ''}`;
-  item.textContent = message;
-  stack.appendChild(item);
-  setTimeout(() => item.remove(), 3600);
-}
-
-function showLoader(text, percent = 0) {
-  $('loader-text').textContent = text;
-  $('loader-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
-  $('loader').hidden = false;
-}
-
-function setLoaderText(text, percent) {
-  $('loader-text').textContent = text;
-  if (percent != null) $('loader-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
-}
-
-function hideLoader() {
-  $('loader').hidden = true;
-}
+// $ / $$ / sleep / escapeHtml / 格式化 / 提示 / 加载遮罩 / 渲染档位 都在 js/core/*，
+// 这里只保留与业务状态绑定的读写。
 
 function loadFavs() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(FAV_KEY) || '{}');
-    return { videos: raw.videos || [], sessions: raw.sessions || [] };
-  } catch {
-    return { videos: [], sessions: [] };
-  }
+  const raw = readJson(FAV_KEY, {});
+  return { videos: raw?.videos || [], sessions: raw?.sessions || [] };
 }
 
 function saveFavs() {
-  localStorage.setItem(FAV_KEY, JSON.stringify(state.favs));
+  writeJson(FAV_KEY, state.favs);
 }
 
 function toggleFav(kind, id) {
@@ -224,35 +166,27 @@ function loadUser() {
     avatar: '',
     loggedIn: false,
   };
-  try {
-    const raw = JSON.parse(localStorage.getItem(USER_KEY) || 'null');
-    return raw ? { ...fallback, ...raw } : fallback;
-  } catch {
-    return fallback;
-  }
+  const raw = readJson(USER_KEY, null);
+  return raw ? { ...fallback, ...raw } : fallback;
 }
 
 function saveUser() {
-  localStorage.setItem(USER_KEY, JSON.stringify(state.user));
+  writeJson(USER_KEY, state.user);
   renderUserChrome();
 }
 
 function loadSettings() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
-    return {
-      ...DEFAULT_SETTINGS,
-      ...raw,
-      autoplayNext: false,
-      showPerf: localStorage.getItem(PERF_KEY) === '1',
-    };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
+  const raw = readJson(SETTINGS_KEY, {}) || {};
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    autoplayNext: false,
+    showPerf: readFlag(PERF_KEY),
+  };
 }
 
 function saveSettings() {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+  writeJson(SETTINGS_KEY, state.settings);
 }
 
 function loadFriends() {
@@ -260,21 +194,13 @@ function loadFriends() {
     { name: 'Mia', status: '正在练习 Hip-Hop', online: true },
     { name: 'Leo', status: '今天已完成 2 段跟练', online: false },
   ];
-  try {
-    const raw = JSON.parse(localStorage.getItem(FRIENDS_KEY) || 'null');
-    return Array.isArray(raw) && raw.length ? raw : seeded;
-  } catch {
-    return seeded;
-  }
+  const raw = readJson(FRIENDS_KEY, null);
+  return Array.isArray(raw) && raw.length ? raw : seeded;
 }
 
 function loadProfileStats() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(PROFILE_STATS_KEY) || 'null');
-    if (saved && Number.isFinite(saved.total)) return saved;
-  } catch {
-    /* 重新生成演示数据 */
-  }
+  const saved = readJson(PROFILE_STATS_KEY, null);
+  if (saved && Number.isFinite(saved.total)) return saved;
   const total = Math.floor(25 * 60 + Math.random() * 145 * 60);
   const stats = {
     total,
@@ -282,12 +208,12 @@ function loadProfileStats() {
     count: Math.floor(1 + Math.random() * 9),
     favs: Math.floor(Math.random() * 10),
   };
-  localStorage.setItem(PROFILE_STATS_KEY, JSON.stringify(stats));
+  writeJson(PROFILE_STATS_KEY, stats);
   return stats;
 }
 
 function saveFriends() {
-  localStorage.setItem(FRIENDS_KEY, JSON.stringify(state.friends));
+  writeJson(FRIENDS_KEY, state.friends);
 }
 
 /* ------------------------------------------------------------------ 路由 */
@@ -1831,78 +1757,9 @@ function renderFavorite() {
 }
 
 /* -------------------------------------------------------------- 性能埋点 */
+// 计数器与面板刷新在 js/core/perf-hud.js；这里只声明「什么时候算可见」
+configurePerfHud({ visible: () => state.settings.showPerf && STAGE_ROUTES.has(state.route) });
 
-const perf = {
-  teach: 0,
-  live: 0,
-  replay: 0,
-  dropped: 0,
-  serverMs: 0,
-  stages: null,
-  encodeMs: 0,
-  frameAgeMs: 0,
-  cameraMs: 0,
-};
-let teachFpsHandle = 0;
-let teachFpsMode = '';
-
-function syncPerfHud() {
-  const hud = $('perf-hud');
-  if (hud) hud.hidden = !state.settings.showPerf || !STAGE_ROUTES.has(state.route);
-}
-
-function startTeachFps() {
-  if (teachFpsHandle) return;
-  const video = $('teach-video');
-  if (video.requestVideoFrameCallback) {
-    // requestVideoFrameCallback 统计的是实际送显帧，能区分「视频掉帧」与「屏幕刷新」
-    teachFpsMode = 'video';
-    const tick = () => {
-      perf.teach += 1;
-      teachFpsHandle = video.requestVideoFrameCallback(tick);
-    };
-    teachFpsHandle = video.requestVideoFrameCallback(tick);
-  } else {
-    teachFpsMode = 'raf';
-    const tick = () => {
-      perf.teach += 1;
-      teachFpsHandle = requestAnimationFrame(tick);
-    };
-    teachFpsHandle = requestAnimationFrame(tick);
-  }
-}
-
-function stopTeachFps() {
-  if (!teachFpsHandle) return;
-  if (teachFpsMode === 'video') $('teach-video')?.cancelVideoFrameCallback?.(teachFpsHandle);
-  else cancelAnimationFrame(teachFpsHandle);
-  teachFpsHandle = 0;
-  teachFpsMode = '';
-}
-
-function initPerfHud() {
-  window.setInterval(() => {
-    if (!state.settings.showPerf || !STAGE_ROUTES.has(state.route)) return;
-    $('perf-teach').textContent = `教学 ${perf.teach} fps`;
-    $('perf-live').textContent = `接收 ${perf.live} fps · 推理 ${Math.round(perf.serverMs)}ms`;
-    const stages = perf.stages;
-    $('perf-stage').textContent = stages
-      ? `解码 ${stages.decode_ms} · 骨架 ${stages.infer_ms} · 掩码 ${stages.mask_ms} · 编码 ${Math.round(perf.encodeMs)} ms`
-      : `分阶段耗时 -- · 编码 ${Math.round(perf.encodeMs)} ms`;
-    if ($('perf-hud-note')) {
-      // 抓帧→回显的实测总时长；相机列是摄像头自身出帧延迟，>120ms 通常是曝光/虚拟摄像头
-      const gpuNote = LOW_GPU ? ' · 软件渲染（帧率上限约 15fps，打开显卡加速可到 60）' : '';
-      $('perf-hud-note').textContent =
-        `抓帧→回显 ${Math.round(perf.frameAgeMs)}ms · 相机 ${Math.round(perf.cameraMs)}ms` + gpuNote;
-    }
-    $('perf-drop').textContent = `丢帧 ${perf.dropped}/s`;
-    $('perf-replay').textContent = `回放 ${perf.replay} fps`;
-    perf.teach = 0;
-    perf.live = 0;
-    perf.replay = 0;
-    perf.dropped = 0;
-  }, 1000);
-}
 
 /* ------------------------------------------------------------------ 实时跟练 */
 
@@ -2232,11 +2089,9 @@ const TIP_REGIONS = [
 const TIP_MIN_PIXELS = 10; // 区域内像素太少不评估（掩码只有 96×96，避免噪声）
 const TIP_MIN_COVER = 0.62; // 你的轮廓覆盖率低于此值才提示
 const TIP_COOLDOWN_MS = 5000; // 同一部位提示冷却
-const TIP_SHOW_MS = 3400;
 const PRAISE_INTERVAL_MS = 12000;
 const OFFSET_THRESHOLD = 0.16; // 质心偏移阈值（以肩宽为单位）
 const regionTipAt = new Map();
-let tipHideTimer = 0;
 let lastPraiseAt = 0;
 
 /**
@@ -2358,195 +2213,13 @@ function tipTextFor(entry) {
   return `${name}再向上抬高一点点就贴合了`;
 }
 
-/* 小教练语音播报：浏览器自带 speechSynthesis，不需要后端或联网。
-   音色固定为一个普通话音色，不提供选择（系统里的中文音色名五花八门，
-   用户根本分不清哪个是普通话）。挑选顺序：Edge 的 Natural 在线音 >
-   晓晓/晓伊/云希等高质量音 > 婷婷/美佳/Google 中文 > 其他普通话；
-   粤语（zh-HK/zh-MO/yue）一律排除。音色列表由系统异步加载。 */
-let coachVoices = [];
-let coachVoice = null;
-
-const COACH_VOICE_HINTS = [
-  [/natural|online/i, 6],
-  [/xiaoxiao/i, 5],
-  [/xiaoyi/i, 4.6],
-  [/yunxi|yunyang|yunjian|xiaomo/i, 4.2],
-  [/ting-?ting/i, 4],
-  [/mei-?jia|meijia/i, 3.6],
-  [/google/i, 3.2],
-  [/yaoyao/i, 2.6],
-  [/huihui|kangkang/i, 0.6],
-];
-
-function voiceLang(voice) {
-  return (voice.lang || '').toLowerCase().replace(/_/g, '-');
-}
-
-/**
- * 只要普通话音色。
- * 旧判断 /^zh([-_](cn|hans|sg))?/ 里分组是可选的，等于"以 zh 开头就算"，
- * 于是 zh-HK（Tracy/Sinji 等粤语音）也会被选进来，播报听起来就是粤语。
- */
-function isMandarinVoice(voice) {
-  const lang = voiceLang(voice);
-  const name = voice.name || '';
-  if (/(^|-)yue\b|zh-(hk|mo)\b/.test(lang)) return false;
-  if (/cantonese|粤语|粵語|广东话|廣東話|hong\s*kong|香港/i.test(name)) return false;
-  if (lang.startsWith('zh')) return true;
-  return /chinese|中文|普通话|國語|国语/i.test(name);
-}
-
-/** 普通话优先：zh-CN/zh-Hans/zh-SG 最高，zh-TW/zh-Hant（台湾国语）次之。 */
-function mandarinBonus(voice) {
-  const lang = voiceLang(voice);
-  if (lang === 'zh' || /^zh-?(cn|hans|sg)\b/.test(lang)) return 2;
-  if (/^zh-?(tw|hant)\b/.test(lang)) return 1;
-  return 0;
-}
-
-function coachVoiceScore(voice) {
-  const name = voice.name || '';
-  let score = 1;
-  COACH_VOICE_HINTS.forEach(([pattern, weight]) => {
-    if (pattern.test(name)) score = weight;
-  });
-  if (voice.localService === false) score += 0.2; // 在线音通常更自然
-  return score + mandarinBonus(voice);
-}
-
-function loadCoachVoices() {
-  if (!('speechSynthesis' in window)) return [];
-  coachVoices = window.speechSynthesis
-    .getVoices()
-    .filter(isMandarinVoice)
-    .sort((a, b) => coachVoiceScore(b) - coachVoiceScore(a));
-  return coachVoices;
-}
-
-function resolveCoachVoice() {
-  if (!('speechSynthesis' in window)) return null;
-  const voices = coachVoices.length ? coachVoices : loadCoachVoices();
-  // 固定用评分最高的那一个普通话音色，不再读设置里的历史选择
-  return voices[0] || null;
-}
-
-if ('speechSynthesis' in window && window.speechSynthesis.addEventListener) {
-  window.speechSynthesis.addEventListener('voiceschanged', () => {
-    coachVoices = [];
-    coachVoice = resolveCoachVoice();
-  });
-}
-
-/* 播报优先走后端 Kokoro（固定普通话音色，与系统语音包无关），
-   请求失败/未就绪时回退浏览器 speechSynthesis。
-   合成结果按「语速|文本」缓存成 Blob URL，重复提示不再合成。 */
-const coachTtsCache = new Map();
-const COACH_TTS_CACHE_MAX = 40;
-let coachAudio = null;
-let coachSpeakSeq = 0;
-let coachTtsBlockedUntil = 0; // 服务端不可用后静默 30s，避免每条提示都等超时
-
-function speakLocal(text, rate) {
-  if (!('speechSynthesis' in window) || !('SpeechSynthesisUtterance' in window)) return;
-  const synth = window.speechSynthesis;
-  try {
-    synth.cancel(); // 新提示打断上一条，避免多条叠加
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'zh-CN';
-    utterance.rate = rate;
-    utterance.pitch = 1.05;
-    utterance.volume = 1;
-    const voice = coachVoice || resolveCoachVoice();
-    if (voice) utterance.voice = voice;
-    synth.speak(utterance);
-  } catch {
-    // 浏览器不支持或尚未获得播放权限时，保留文字提示即可
-  }
-}
-
-async function coachTtsUrl(text, rate) {
-  const key = `${rate.toFixed(2)}|${text}`;
-  const cached = coachTtsCache.get(key);
-  if (cached) return cached;
-  if (performance.now() < coachTtsBlockedUntil) throw new Error('tts cooldown');
-  let blob;
-  try {
-    blob = await api.synthesizeSpeech(text, rate);
-  } catch (error) {
-    coachTtsBlockedUntil = performance.now() + 30000;
-    throw error;
-  }
-  const url = URL.createObjectURL(blob);
-  coachTtsCache.set(key, url);
-  if (coachTtsCache.size > COACH_TTS_CACHE_MAX) {
-    const [oldKey, oldUrl] = coachTtsCache.entries().next().value;
-    coachTtsCache.delete(oldKey);
-    URL.revokeObjectURL(oldUrl);
-  }
-  return url;
-}
-
-async function speakText(text, { interrupt = true } = {}) {
-  if (!text) return;
-  const rate = Math.min(2, Math.max(0.5, Number(state.settings?.coachRate) || 1));
-  if (interrupt) stopCoachVoice();
-  const seq = (coachSpeakSeq += 1);
-  try {
-    const url = await coachTtsUrl(text, rate);
-    if (seq !== coachSpeakSeq) return; // 已被更新的提示打断
-    const audio = new Audio(url);
-    coachAudio = audio;
-    audio.onended = () => {
-      if (coachAudio === audio) coachAudio = null;
-    };
-    await audio.play();
-  } catch {
-    if (seq !== coachSpeakSeq) return;
-    speakLocal(text, rate);
-  }
-}
-
-function speakCoachTip(text) {
-  if (!state.settings.voiceTips) return;
-  speakText(text);
-}
-
-function stopCoachVoice() {
-  coachSpeakSeq += 1; // 让在途的合成请求作废
-  if (coachAudio) {
-    coachAudio.pause();
-    coachAudio.currentTime = 0;
-    coachAudio = null;
-  }
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-}
-
-function showCoachTip(text) {
-  const tip = $('coach-tip');
-  if (!tip) return;
-  tip.textContent = text;
-  tip.hidden = false;
-  // 强制回流，保证 hidden 移除后过渡动画生效
-  void tip.offsetWidth;
-  tip.classList.add('is-show');
-  speakCoachTip(text);
-  clearTimeout(tipHideTimer);
-  tipHideTimer = setTimeout(() => {
-    tip.classList.remove('is-show');
-    setTimeout(() => {
-      if (!tip.classList.contains('is-show')) tip.hidden = true;
-    }, 260);
-  }, TIP_SHOW_MS);
-}
-
-function hideCoachTip() {
-  const tip = $('coach-tip');
-  if (!tip) return;
-  clearTimeout(tipHideTimer);
-  tip.classList.remove('is-show');
-  tip.hidden = true;
-  stopCoachVoice();
-}
+/* 小教练的「说」全部在 js/voice/coach-voice.js（气泡、播报、音色挑选）。
+   这里只注入它需要的三件事：后端 TTS、当前语速、语音提示开关。 */
+configureCoachVoice({
+  synthesize: (text, rate) => api.synthesizeSpeech(text, rate),
+  getRate: () => state.settings?.coachRate,
+  isTipsEnabled: () => state.settings.voiceTips,
+});
 
 /* ---------------------------------------------------------- 语音指令（本地） */
 
