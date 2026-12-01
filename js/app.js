@@ -372,9 +372,9 @@ async function applyRoute() {
   if (name === 'class') await openRouteClass(param);
   if (name === 'history') await refreshSessions(false);
   if (name === 'correct') {
-    // 每次进来都从全屏剧场开始
+    // 每次进来都从全屏剧场开始；控制条先留着，等用户真正开始播放或动了鼠标再收
     setReplayMode(false);
-    dismissIdle();
+    showReplayControls();
     if (!state.sessions.length) await refreshSessions(true);
     if (param) await loadSession(param);
     else if (state.currentSessionId) await loadSession(state.currentSessionId);
@@ -2971,16 +2971,25 @@ function setPlayIcon(playing) {
   button.classList.toggle('is-playing', playing);
   button.setAttribute('aria-label', playing ? '暂停' : '播放');
   $('replay-root')?.classList.toggle('is-playing', playing);
-  // 不管是播放还是暂停，鼠标不动一会儿就把控制条收起来，画面吃满整块舞台
-  dismissIdle();
+  // 播放中鼠标不动一会儿就把控制条收起来；暂停时先留着，方便点播放/拖进度
+  if (playing) dismissIdle();
+  else showReplayControls();
+}
+
+/** 立刻把控制条叫回来，并且不重新开始计时（进页面时用，别让控件一上来就消失） */
+function showReplayControls() {
+  const root = $('replay-root');
+  if (!root) return;
+  root.classList.remove('is-idle');
+  if (idleTimer) window.clearTimeout(idleTimer);
+  idleTimer = 0;
 }
 
 /** 鼠标静止一会儿就把控件淡出，把整块画面还给视频；动一下鼠标立刻回来 */
 function dismissIdle() {
   const root = $('replay-root');
   if (!root) return;
-  root.classList.remove('is-idle');
-  if (idleTimer) window.clearTimeout(idleTimer);
+  showReplayControls();
   idleTimer = window.setTimeout(() => {
     idleTimer = 0;
     if (root.classList.contains('is-cinema')) {
