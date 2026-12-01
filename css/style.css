@@ -755,6 +755,45 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .rec-stage .vcard:hover .vcard__img { transform: scale(1.045); }
 .rec-stage .vcard.is-offstage { pointer-events: none; }
 
+/* 首页推荐：3D coverflow —— 卡片按档位前后错开、绕 Y 轴略有转角；
+   拖拽期间关掉过渡让卡片 1:1 跟手，松手后再滑到最近的档位。
+   回放页的胶片条同样带 .rec-stage，所以这里用 #home-carousel-track 限定范围。 */
+#home-carousel-track {
+  perspective: 1500px;
+  perspective-origin: 50% 46%;
+  cursor: grab;
+}
+#home-carousel-track.is-dragging { cursor: grabbing; }
+#home-carousel-track .vcard {
+  transform: translate(-50%, -50%) translate3d(var(--tx, 0px), var(--ty, 0px), var(--tz, 0px))
+    rotateY(var(--ry, 0deg)) rotateZ(var(--rz, 0deg)) scale(var(--s, 1));
+  transform-style: preserve-3d;
+  backface-visibility: hidden;
+  transition: transform 0.72s cubic-bezier(0.19, 0.72, 0.13, 1), opacity 0.5s var(--ease),
+    box-shadow 0.35s var(--ease);
+}
+#home-carousel-track.is-dragging .vcard { transition: none; }
+#home-carousel-track .vcard:hover {
+  transform: translate(-50%, -50%) translate3d(var(--tx, 0px), var(--ty, 0px), var(--tz, 0px))
+    rotateY(var(--ry, 0deg)) rotateZ(var(--rz, 0deg)) scale(var(--s, 1));
+}
+/* 中间那张卡缓慢掠过一道高光，静止时也有"在呼吸"的感觉 */
+#home-carousel-track .vcard.is-center::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent 18%, rgba(255, 255, 255, 0.26) 46%, transparent 72%);
+  background-size: 260% 100%;
+  animation: arcShine 7s ease-in-out infinite;
+}
+#home-carousel-track .vcard.is-center { box-shadow: 0 18px 38px rgba(0, 0, 0, 0.28); }
+/* 软件渲染：过渡缩短、省掉掠光，避免掉帧 */
+html.is-lowgpu #home-carousel-track .vcard { transition-duration: 0.5s; }
+html.is-lowgpu #home-carousel-track .vcard.is-center::after { display: none; }
+
 .rec-skeleton {
   position: absolute;
   left: 50%;

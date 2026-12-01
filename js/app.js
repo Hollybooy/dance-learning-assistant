@@ -835,15 +835,100 @@ function layoutStack(cards, centerIndex, step = 0, levels = REC_LEVELS) {
   });
 }
 
-function layoutRec(step = 0) {
-  layoutStack(recCards, recIndex, step);
+/* 首页推荐用的是和课程大厅同一套「3D coverflow」：卡片按档位做透视旋转与纵深位移，
+   拖拽时 1:1 跟手，松手按速度吸附。回放页的胶片条仍走 layoutStack（2D 堆叠）。 */
+
+let recPos = 0;      // 连续位置：拖拽时是小数，吸附后回到整数
+let recVel = 0;      // 拖拽速度采样（档/毫秒），用来决定松手后要不要多走一张
+let recDrag = null;
+let recLastMove = 0;
+
+/** 卡片实测尺寸优先，卡片还没渲染时退回 CSS 里那套比例。 */
+function recMetrics() {
+  const stage = $('home-carousel-track');
+  const card = recCards[0];
+  const wide = stage?.clientWidth || 960;
+  const tall = stage?.clientHeight || 300;
+  const cardW = card?.offsetWidth || Math.min(Math.max(wide * 0.23, 196), 292);
+  const cardH = card?.offsetHeight || cardW * 0.6151;
+  const narrow = wide < 620;
+  return {
+    wide,
+    tall,
+    cardW,
+    cardH,
+    narrow,
+    spacing: cardW * (narrow ? 0.66 : 0.76),
+    cx: wide * 0.5,
+    cy: tall * 0.5,
+    drop: cardH * 0.12,
+    depth: cardW * 0.4,
+  };
+}
+
+/** 档位 → 横向偏移：外侧一档半以后开始压缩，卡片不会一路顶到舞台边上。 */
+function recSpread(d) {
+  const abs = Math.min(Math.abs(d), 2.6);
+  const eased = Math.min(abs, 1.6) + Math.max(0, abs - 1.6) * 0.55;
+  return Math.sign(d) * eased;
+}
+
+function updateRec() {
+  const total = recCards.length;
+  if (!total) return;
+  const m = recMetrics();
+  recCards.forEach((card, index) => {
+    const d = arcWrap(index - recPos, total);
+    const abs = Math.abs(d);
+    // 绕到背后那几张完全透明，这时直接关掉过渡，瞬移回另一侧不会被看见
+    const hidden = abs > 2.7;
+    card.style.transition = hidden ? 'none' : '';
+    card.style.setProperty('--tx', `${(recSpread(d) * m.spacing).toFixed(2)}px`);
+    card.style.setProperty('--ty', `${(Math.pow(Math.min(abs, 3) / 3, 1.6) * m.drop).toFixed(2)}px`);
+    card.style.setProperty('--tz', `${(-abs * m.depth).toFixed(2)}px`);
+    card.style.setProperty('--ry', `${Math.max(-48, Math.min(48, d * 17)).toFixed(2)}deg`);
+    card.style.setProperty('--rz', `${Math.max(-7, Math.min(7, d * 2.2)).toFixed(2)}deg`);
+    card.style.setProperty('--s', Math.max(0.5, 1 / (1 + abs * 0.14)).toFixed(3));
+    card.style.setProperty(
+      '--o',
+      Math.max(0, Math.min(1, 1 - Math.max(0, abs - 1) * 0.28 - Math.max(0, abs - 2) * 1.6)).toFixed(3)
+    );
+    card.style.zIndex = String(80 - Math.round(abs * 10));
+    card.classList.toggle('is-center', abs < 0.5);
+    card.classList.toggle('is-offstage', hidden);
+    card.tabIndex = abs < 0.5 ? 0 : -1;
+  });
+  recIndex = ((Math.round(recPos) % total) + total) % total;
+}
+
+/** 旧名字保留：渲染时和别处都还在调它 */
+function layoutRec() {
+  updateRec();
 }
 
 function moveRec(step) {
   const total = recCards.length;
   if (total < 2) return;
-  recIndex = (recIndex + step + total) % total;
-  layoutRec(step);
+  recPos = Math.round(recPos) + step;
+  updateRec();
+  return recPos;
+}
+
+/** 松手吸附：把连续位置收成整数，顺手吃掉一点惯性。 */
+function snapRec(velocity = 0) {
+  if (!recCards.length) return;
+  const glide = Math.max(-0.5, Math.min(0.5, velocity));
+  recPos = Math.round(recPos + glide);
+  updateRec();
+  startRecAuto();
+}
+
+/** 点到哪张就把哪张转到中间。 */
+function focusRec(index) {
+  const total = recCards.length;
+  if (!total) return;
+  recPos += arcWrap(index - recPos, total);
+  updateRec();
 }
 
 function renderHome() {
@@ -851,11 +936,13 @@ function renderHome() {
   track.innerHTML = '';
   recCards = [];
   recIndex = 0;
+  recPos = 0;
+  recVel = 0;
   // 首页只排布非 using_total 系列的素材（内置风格课程 + 后台上传视频）
   const videos = state.videos.filter((video) => !video.master).slice(0, 12);
 
   $('home-sub').textContent = videos.length
-    ? `${videos.length} 个课程可选，选中即可开始跟练`
+    ? `${videos.length} 个课程可选，左右拖拽或滚轮换一张，点中间的卡片开始跟练`
     : '从教学视频库开始今天的练习';
 
   if (!videos.length) {
@@ -899,10 +986,9 @@ function renderHome() {
     recCards.push(card);
     card.addEventListener('click', () => {
       if (Date.now() - recDragMovedAt < 320) return; // 拖拽松手后的误触
-      if (position !== recIndex) {
+      if (Math.abs(arcWrap(position - recPos, recCards.length)) >= 0.5) {
         // 点两侧的卡：先把它转到中间，再点一次才进课程
-        recIndex = position;
-        layoutRec();
+        focusRec(position);
         return;
       }
       openCourse(video.id);
@@ -4379,11 +4465,26 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && shell.classList.contains('is-rail-open')) closeRail();
-    // 课程大厅里左右方向键翻轮播（输入框里不抢键）
-    if (state.route !== 'classes' || state.category !== 'all') return;
-    if ($('class-arc')?.hidden) return;
     const tag = (event.target?.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || event.target?.isContentEditable) return;
+    // 首页推荐轮播：左右方向键换一张
+    if (state.route === 'home' && recCards.length > 1) {
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        holdRecAuto();
+        moveRec(1);
+        return;
+      }
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        holdRecAuto();
+        moveRec(-1);
+        return;
+      }
+    }
+    // 课程大厅里左右方向键翻轮播
+    if (state.route !== 'classes' || state.category !== 'all') return;
+    if ($('class-arc')?.hidden) return;
     if (event.key === 'ArrowRight') {
       event.preventDefault();
       moveArc(1);
@@ -4823,7 +4924,6 @@ function bindEvents() {
   });
   const recStage = $('home-carousel-track');
   const recBox = $('home-carousel');
-  let recDragFrom = null;
   // 悬停整个轮播（含两侧箭头）都暂停，指针在箭头上时也不能继续自动翻页
   recBox.addEventListener('pointerenter', stopRecAuto);
   recBox.addEventListener('pointerleave', () => {
@@ -4831,20 +4931,51 @@ function bindEvents() {
   });
   recStage.addEventListener('pointerdown', (event) => {
     holdRecAuto();
-    recDragFrom = { x: event.clientX, y: event.clientY };
+    recVel = 0;
+    recLastMove = performance.now();
+    recDrag = { x: event.clientX, pos: recPos };
+    recStage.classList.add('is-dragging');
+    try {
+      recStage.setPointerCapture?.(event.pointerId);
+    } catch {
+      /* 合成事件没有真实 pointerId */
+    }
   });
-  recStage.addEventListener('pointerup', (event) => {
-    if (!recDragFrom) return;
-    const dx = event.clientX - recDragFrom.x;
-    recDragFrom = null;
-    // 横向轮播只认左右拖：往左拖 = 下一张
-    if (Math.abs(dx) < 40) return;
-    recDragMovedAt = Date.now();
-    moveRec(dx < 0 ? 1 : -1);
+  recStage.addEventListener('pointermove', (event) => {
+    if (!recDrag) return;
+    const dx = event.clientX - recDrag.x;
+    if (Math.abs(dx) > 3) recDragMovedAt = Date.now();
+    const m = recMetrics();
+    const next = recDrag.pos - dx / Math.max(1, m.spacing);
+    const now = performance.now();
+    const dt = Math.max(1, now - recLastMove);
+    recVel = (next - recPos) / dt;
+    recLastMove = now;
+    recPos = next;
+    updateRec();
   });
-  recStage.addEventListener('pointerleave', () => {
-    recDragFrom = null;
-  });
+  const endRecDrag = () => {
+    if (!recDrag) return;
+    recDrag = null;
+    recStage.classList.remove('is-dragging');
+    // 停手超过 120ms 就不算甩动；系数压在 40，正常拖一张不会多飞一张
+    snapRec(performance.now() - recLastMove < 120 ? recVel * 40 : 0);
+  };
+  recStage.addEventListener('pointerup', endRecDrag);
+  recStage.addEventListener('pointercancel', endRecDrag);
+  recStage.addEventListener('pointerleave', endRecDrag);
+  recStage.addEventListener(
+    'wheel',
+    (event) => {
+      if (!recCards.length) return;
+      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      event.preventDefault();
+      holdRecAuto();
+      recVel = 0;
+      moveRec(event.deltaY > 0 ? 1 : -1);
+    },
+    { passive: false }
+  );
 
   // 轮播 / 胶片条左右翻页
   $$('.filmstrip').forEach((container) => {
