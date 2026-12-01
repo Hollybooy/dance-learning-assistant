@@ -121,7 +121,7 @@ const state = {
   user: loadUser(),
   settings: loadSettings(),
   friends: loadFriends(),
-  demoStats: loadProfileStats(),
+  statsAcc: loadProfileStats(),
   overlayMode: false,
   arcIndex: 0,
   arcTimer: 0,
@@ -198,18 +198,24 @@ function loadFriends() {
   return Array.isArray(raw) && raw.length ? raw : seeded;
 }
 
+/**
+ * 学习时长累加器。
+ *
+ * 只增不减：每段回放第一次进入列表时把时长累加进去，之后即使回放被删除，
+ * 已累计的时长也不会回退（用户要的是"练过多少"，不是"现在存着多少"）。
+ * counted 记录已经统计过的回放 id，避免刷新列表时重复累加。
+ */
 function loadProfileStats() {
   const saved = readJson(PROFILE_STATS_KEY, null);
-  if (saved && Number.isFinite(saved.total)) return saved;
-  const total = Math.floor(25 * 60 + Math.random() * 145 * 60);
-  const stats = {
-    total,
-    master: Math.floor(10 * 60 + Math.random() * Math.min(total - 60, 95 * 60)),
-    count: Math.floor(1 + Math.random() * 9),
-    favs: Math.floor(Math.random() * 10),
+  // 旧版本存的是随机演示数字、没有 counted 字段：直接丢掉，从当前回放重新累计
+  const legacy = !Array.isArray(saved?.counted);
+  const total = Number(saved?.total);
+  const master = Number(saved?.master);
+  return {
+    total: !legacy && Number.isFinite(total) && total > 0 ? total : 0,
+    master: !legacy && Number.isFinite(master) && master > 0 ? master : 0,
+    counted: legacy ? [] : saved.counted.filter((id) => typeof id === 'string'),
   };
-  writeJson(PROFILE_STATS_KEY, stats);
-  return stats;
 }
 
 function saveFriends() {
@@ -3110,6 +3116,8 @@ async function refreshSessions(selectFirst = false) {
     /* 离线时仍展示完整、可播放的本地演示记录 */
   }
   state.sessions = [...remote, ...buildDemoSessions()];
+  // 先把新回放的时长并入累计计时，再渲染——删除回放后这里的数字不会回退
+  accumulateStats();
   renderHistory();
   renderCorrectFilmstrip();
   renderRail();
@@ -3988,16 +3996,70 @@ function formatDurationLong(seconds) {
   return `${minutes}m`;
 }
 
-function profileStats() {
-  return state.demoStats;
+/** 《古风燃脂》系列的标识：大师课时长只统计这条线。 */
+const MASTER_KEYWORD = '古风燃脂';
+
+function isMasterSession(session) {
+  if (!session) return false;
+  if (String(session.title || '').includes(MASTER_KEYWORD)) return true;
+  const course = state.localCourses?.find((item) => item.id === session.video_id);
+  return Boolean(course && String(course.title || '').includes(MASTER_KEYWORD));
 }
+
+/** 把还没统计过的回放并入累加器；删除回放不会从这里扣回去。 */
+function accumulateStats() {
+  if (!state.statsAcc) state.statsAcc = loadProfileStats();
+  const acc = state.statsAcc;
+  const counted = new Set(acc.counted);
+  let changed = false;
+  for (const session of state.sessions || []) {
+    const id = session?.id;
+    if (!id || counted.has(id)) continue;
+    const seconds = Math.max(0, Number(session.duration) || 0);
+    acc.total += seconds;
+    if (isMasterSession(session)) acc.master += seconds;
+    counted.add(id);
+    changed = true;
+  }
+  if (changed) {
+    // 只保留最近的 id，防止 localStorage 无限膨胀
+    acc.counted = Array.from(counted).slice(-800);
+    writeJson(PROFILE_STATS_KEY, acc);
+  }
+  return acc;
+}
+
+function profileStats() {
+  const acc = accumulateStats();
+  return {
+    total: acc.total,
+    master: acc.master,
+    // 练习视频 = 当前还在的回放（删掉的自动出列）
+    count: (state.sessions || []).length,
+    // 收藏 = 课程收藏 + 回放收藏，取消收藏后立刻减少
+    favs: (state.favs?.videos?.length || 0) + (state.favs?.sessions?.length || 0),
+  };
+}
+
+/** 调试用：控制台执行 __dmStats() 可以看到四项统计的原始来源。 */
+window.__dmStats = () => {
+  const stats = profileStats();
+  return {
+    ...stats,
+    replaySeconds: state.statsAcc?.total || 0,
+    masterSeconds: state.statsAcc?.master || 0,
+    countedReplays: state.statsAcc?.counted?.length || 0,
+    favVideos: state.favs?.videos?.length || 0,
+    favSessions: state.favs?.sessions?.length || 0,
+  };
+};
 
 function renderProfileStats() {
   const data = profileStats();
   const cards = [
-    { label: '累计学习时长', value: formatDurationLong(data.total), hint: '所有练习回放时长之和' },
-    { label: '大师课时长', value: formatDurationLong(data.master), hint: '古风燃脂系列练习累计' },
-    { label: '练习视频', value: String(data.count), hint: '录制并保存的回放数量' },
+    { label: '累计学习时长', value: formatDurationLong(data.total), hint: '所有练习回放时长累加，删除回放不回退' },
+    { label: '大师课时长', value: formatDurationLong(data.master), hint: '《古风燃脂》系列练习累计' },
+    { label: '练习视频', value: String(data.count), hint: '当前保存的回放数量' },
     { label: '收藏', value: String(data.favs), hint: '课程与回放收藏合计' },
   ];
   $('profile-stats').innerHTML = cards
