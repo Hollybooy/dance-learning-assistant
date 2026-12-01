@@ -44,6 +44,10 @@ export const api = {
 
   getSession: (id) => fetch(apiUrl(`/api/sessions/${id}`)).then(parse),
 
+  /** 跟随度（关节夹角 + DTW 对齐）由后端统一计算，前端不再自己算，避免两处口径不一致 */
+  getFollow: (id, refresh = false) =>
+    fetch(apiUrl(`/api/sessions/${id}/follow${refresh ? '?refresh=1' : ''}`)).then(parse),
+
   deleteSession: (id) =>
     fetch(apiUrl(`/api/sessions/${id}`), { method: 'DELETE' }).then(parse),
 

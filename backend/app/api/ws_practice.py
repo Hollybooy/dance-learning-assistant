@@ -33,6 +33,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from ..config import POSE_SMOOTH, RECORD_FPS
+from ..services.follow_score import score_session
 from ..services.pose_engine import PoseStabilizer, live_pose_engine
 from ..services.session_store import SessionRecorder
 from ..services.video_store import video_store
@@ -220,6 +221,9 @@ async def practice_socket(ws: WebSocket) -> None:
                     continue
                 meta = await recorder.stop()
                 recorder = None
+                # 跟随度放到后台算（读两端 pose.json 再做 DTW，几十到几百毫秒），
+                # 先回包让前端立刻跳回放页，History 的进度条随后自动带上分数
+                asyncio.create_task(asyncio.to_thread(score_session, meta["id"]))
                 await send_json({"type": "record_stopped", "session": meta})
 
             elif kind == "ping":

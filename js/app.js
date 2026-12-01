@@ -2971,15 +2971,11 @@ function setPlayIcon(playing) {
   button.classList.toggle('is-playing', playing);
   button.setAttribute('aria-label', playing ? '暂停' : '播放');
   $('replay-root')?.classList.toggle('is-playing', playing);
-  if (playing) dismissIdle();
-  else {
-    $('replay-root')?.classList.remove('is-idle');
-    if (idleTimer) window.clearTimeout(idleTimer);
-    idleTimer = 0;
-  }
+  // 不管是播放还是暂停，鼠标不动一会儿就把控制条收起来，画面吃满整块舞台
+  dismissIdle();
 }
 
-/** 播放中鼠标静止一会儿就把控件淡出，把整块画面还给视频；动一下鼠标立刻回来 */
+/** 鼠标静止一会儿就把控件淡出，把整块画面还给视频；动一下鼠标立刻回来 */
 function dismissIdle() {
   const root = $('replay-root');
   if (!root) return;
@@ -2987,7 +2983,7 @@ function dismissIdle() {
   if (idleTimer) window.clearTimeout(idleTimer);
   idleTimer = window.setTimeout(() => {
     idleTimer = 0;
-    if (root.classList.contains('is-playing') && root.classList.contains('is-cinema')) {
+    if (root.classList.contains('is-cinema')) {
       root.classList.add('is-idle');
     }
   }, 2400);
@@ -3354,19 +3350,49 @@ function renderHistory() {
   if (!state.videos.length) {
     stars.innerHTML = '<p class="empty-hint">还没有课程，先去上传一个教学视频</p>';
   } else {
-    const maxSegments = Math.max(...state.videos.map((video) => video.segments?.length || 0), 1);
+    // 学习进度：同一门课的所有回放里，挑「跟随良好占比最高」的那条当样本，
+    // 显示这条回放里跟随良好的片段占全部片段的比例（不是平均相似度，也不是练习次数）
+    // 内置课程的 id 是 local-xxx，回放里记的是后端视频 id（backendId），两边都要能对上
+    const best = new Map();
+    const replayCount = new Map();
+    const note = (key, stat) => {
+      if (!key) return;
+      const current = best.get(key);
+      if (!current || stat.ratio > current.ratio) best.set(key, stat);
+    };
+    state.sessions.forEach((session) => {
+      if (!session.video_id) return;
+      // 有多少条回放（不管能不能评分），用于区分"没练过"和"练了但帧数太少"
+      replayCount.set(session.video_id, (replayCount.get(session.video_id) || 0) + 1);
+      const scored = session.follow?.scored || 0;
+      if (!scored) return;
+      const stat = { ratio: (session.follow.good || 0) / scored, good: session.follow.good || 0, scored };
+      note(session.video_id, stat);
+    });
+
     state.videos.forEach((video) => {
-      const percent = Math.round(((video.segments?.length || 0) / maxSegments) * 100);
+      const stat = best.get(video.id) || best.get(video.backendId);
+      const replays = replayCount.get(video.id) || replayCount.get(video.backendId) || 0;
+      const percent = stat ? Math.round(stat.ratio * 100) : 0;
       const row = document.createElement('div');
       row.className = 'progress-row';
       row.innerHTML = `
         <div class="progress-row__top">
           <b>${escapeHtml(video.title)}</b>
-          <span>${video.segments?.length || 0} 片段 · ${video.pose_status === 'ready' ? '骨架就绪' : '分析中'}</span>
+          <span>${
+            stat
+              ? `跟随良好 ${percent}%（${stat.good}/${stat.scored} 片段）`
+              : replays
+                ? `${replays} 条回放 · 暂无评分数据`
+                : `${video.segments?.length || 0} 片段 · 暂无练习回放`
+          }</span>
         </div>
-        <div class="progress-row__bar"><i style="width:${Math.max(6, percent)}%"></i></div>
+        <div class="progress-row__bar"><i style="width:${stat ? Math.max(2, percent) : 0}%"></i></div>
       `;
       row.style.cursor = 'pointer';
+      row.title = stat
+        ? `按跟随良好的片段占比计算：取该课程下表现最好的那条回放（共 ${replays} 条）`
+        : '';
       row.addEventListener('click', () => openCourse(video.id));
       stars.appendChild(row);
     });
@@ -3565,209 +3591,24 @@ function stepSession(direction) {
 }
 
 /*
- * 跟随度：比的是「关节夹角」，不是关键点的绝对位置。
- * 之前的算法先把髋部对齐、再用肩宽归一化，再逐点比距离——体型比例不同（手臂长、
- * 腿长、站得远近）会直接变成扣分：同一支舞被拍成竖屏近景就能从 90% 掉到 40%。
- * 换成夹角（肩肘腕、髋膝踝、躯干轴）后，只跟动作方向有关，与画幅、身材无关。
- * 实测同一段舞蹈错位 200ms 时约 89.7%，完全不同的舞蹈约 44%。
+ * 跟随度由后端统一计算（backend/app/services/follow_score.py）：
+ * 关节夹角（与身材、画幅无关）+ DTW 时间对齐，取 60 格的平均分。
+ * 回放页的分段条和 History 的「学习进度」读同一份结果，
+ * 不会出现「分段条 43%、进度条 45%」这种两处对不上的情况。
  */
-const SIMILARITY_TRIPLES = [
-  [11, 13, 15], [12, 14, 16],   // 左右手肘
-  [23, 25, 27], [24, 26, 28],   // 左右膝盖
-  [11, 23, 24], [12, 24, 23],   // 躯干扭角
-  [11, 12, 23], [12, 11, 24],   // 肩线与髋线的夹角
-];
-/* 平均角差多少度算「完全不像」：60° 时给 0 分 */
-const SIMILARITY_TOLERANCE_DEG = 60;
+const FOLLOW_GOOD_RATIO = 0.7;
 
-function jointAngles(pose) {
-  if (!pose) return null;
-  const out = [];
-  for (const [i, j, k] of SIMILARITY_TRIPLES) {
-    const a = pose[i];
-    const b = pose[j];
-    const c = pose[k];
-    if (!a || !b || !c) continue;
-    const v1x = a[0] - b[0];
-    const v1y = a[1] - b[1];
-    const v2x = c[0] - b[0];
-    const v2y = c[1] - b[1];
-    const n1 = Math.hypot(v1x, v1y);
-    const n2 = Math.hypot(v2x, v2y);
-    if (n1 < 1e-6 || n2 < 1e-6) continue;
-    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (n1 * n2)));
-    out.push((Math.acos(cos) * 180) / Math.PI);
+/** 一条回放的跟随度：优先用列表里带来的缓存，没有再问后端 */
+async function getFollow(session) {
+  if (!session?.id) return null;
+  if (session.follow?.buckets?.length) return session.follow;
+  try {
+    const follow = await api.getFollow(session.id);
+    session.follow = follow;
+    return follow;
+  } catch {
+    return null;
   }
-  return out.length >= 6 ? out : null;
-}
-
-/** 返回 0~1；两侧缺数据时返回 null（和「很像但得了 0 分」区分开） */
-function poseSimilarity(a, b) {
-  const left = jointAngles(a);
-  const right = jointAngles(b);
-  if (!left || !right) return null;
-  const n = Math.min(left.length, right.length);
-  let sum = 0;
-  for (let i = 0; i < n; i += 1) sum += Math.abs(left[i] - right[i]);
-  const mean = sum / n;
-  return Math.max(0, Math.min(1, 1 - mean / SIMILARITY_TOLERANCE_DEG));
-}
-
-/*
- * 自动对齐：实拍和教学视频不会严格同速同起点——先跳了两秒、中间歇了一下、
- * 或者跟得慢半拍，都会让「同一秒对比」全线低分。
- * 实测：同一支舞的两次实拍，逐帧找最像的姿势平均能到 86.8%，但直接按时间对只有 38.6%，
- * 说明差别全在时间轴上。所以这里用 DTW（动态时间规整）把两条序列在时间上对齐，
- * 再拿对齐后的教学姿势打分。
- */
-const ALIGN_STEP = 0.25;      // 对齐序列的采样间隔（秒）
-const ALIGN_WINDOW = 25;      // 允许的最大时间漂移（秒）
-const alignCache = new Map();
-
-/** 按固定间隔采样「关节夹角序列」，返回 { time: Float32Array, rows: Float32Array[] } */
-function angleSeries(frames, step) {
-  const rows = [];
-  const times = [];
-  if (!frames?.length) return { times, rows };
-  const end = frames[frames.length - 1].t;
-  for (let t = frames[0].t; t <= end; t += step) {
-    const angles = jointAngles(poseAt(frames, t)?.pose);
-    if (angles) {
-      times.push(t);
-      rows.push(angles);
-    }
-  }
-  return { times, rows };
-}
-
-/** 两帧夹角的「平均差异」，0 = 完全一致 */
-function angleDistance(a, b) {
-  const n = Math.min(a.length, b.length);
-  if (!n) return SIMILARITY_TOLERANCE_DEG;
-  let sum = 0;
-  for (let i = 0; i < n; i += 1) sum += Math.abs(a[i] - b[i]);
-  return sum / n;
-}
-
-/**
- * 返回 rec[i] → ref[j] 的映射表（Int32Array）。
- * 起点固定在两边第 0 个样本，终点取最后一行里代价最小的位置（实拍可能比教学短）。
- */
-function dtwMap(rec, ref) {
-  const n = rec.length;
-  const m = ref.length;
-  if (n < 8 || m < 8) return null;
-  const band = Math.max(8, Math.round(ALIGN_WINDOW / ALIGN_STEP));
-  const width = Math.min(m, 2 * band + 1);
-  const cost = new Float32Array(n * width).fill(Infinity);
-  const back = new Int8Array(n * width); // 0=斜(1,1) 1=上(1,0) 2=左(0,1)
-
-  const at = (i, j) => {
-    const lo = Math.max(0, i - band);
-    const k = j - lo;
-    return k >= 0 && k < width ? i * width + k : -1;
-  };
-
-  for (let i = 0; i < n; i += 1) {
-    const lo = Math.max(0, i - band);
-    const hi = Math.min(m - 1, i + band);
-    for (let j = lo; j <= hi; j += 1) {
-      const d = angleDistance(rec[i], ref[j]) / SIMILARITY_TOLERANCE_DEG;
-      const k = i * width + (j - lo);
-      if (i === 0 && j === 0) {
-        cost[k] = d;
-        back[k] = 0;
-        continue;
-      }
-      const prevDiag = at(i - 1, j - 1);
-      const prevUp = at(i - 1, j);
-      const prevLeft = at(i, j - 1);
-      let best = Infinity;
-      let from = 0;
-      if (prevDiag >= 0 && cost[prevDiag] < best) {
-        best = cost[prevDiag];
-        from = 0;
-      }
-      if (prevUp >= 0 && cost[prevUp] < best) {
-        best = cost[prevUp];
-        from = 1;
-      }
-      if (prevLeft >= 0 && cost[prevLeft] < best) {
-        best = cost[prevLeft];
-        from = 2;
-      }
-      cost[k] = d + best;
-      back[k] = from;
-    }
-  }
-
-  /* 终点：最后一行里代价最小处（实拍可能比教学短，不完播） */
-  let endJ = -1;
-  let endCost = Infinity;
-  for (let j = Math.max(0, n - 1 - band); j < m; j += 1) {
-    const k = at(n - 1, j);
-    if (k >= 0 && cost[k] < endCost) {
-      endCost = cost[k];
-      endJ = j;
-    }
-  }
-  if (endJ < 0) return null;
-
-  const map = new Int32Array(n).fill(-1);
-  let i = n - 1;
-  let j = endJ;
-  while (i >= 0 && j >= 0) {
-    const k = at(i, j);
-    if (k < 0) break;
-    map[i] = j;
-    const from = back[k];
-    if (i === 0 && j === 0) break;
-    if (from === 0) {
-      i -= 1;
-      j -= 1;
-    } else if (from === 1) {
-      i -= 1;
-    } else {
-      j -= 1;
-    }
-  }
-  /* 回溯没覆盖到的前几帧，顺序补上（起点附近的平段） */
-  let last = map[0] >= 0 ? map[0] : 0;
-  for (let k = 0; k < n; k += 1) {
-    if (map[k] >= 0) {
-      last = map[k];
-    } else {
-      map[k] = last;
-    }
-  }
-  return map;
-}
-
-/**
- * 返回「实拍第 t 秒 → 教学第几秒」的查询函数。
- * 拿不到序列时退回按 0 秒对齐（旧行为）。
- */
-function aligner(session, teachFrames) {
-  const key = `${session.id}:${session.video_id}`;
-  const cached = alignCache.get(key);
-  if (cached) return cached;
-
-  let resolver = (t) => t;
-  const rec = angleSeries(session.frames, ALIGN_STEP);
-  const ref = angleSeries(teachFrames, ALIGN_STEP);
-  if (rec.rows.length > 20 && ref.rows.length > 20) {
-    const map = dtwMap(rec.rows, ref.rows);
-    if (map) {
-      resolver = (t) => {
-        if (!rec.times.length) return t;
-        const i = Math.max(0, Math.min(rec.times.length - 1, Math.round((t - rec.times[0]) / ALIGN_STEP)));
-        const j = map[i] >= 0 ? map[i] : i;
-        return ref.times[Math.min(ref.times.length - 1, Math.max(0, j))] ?? t;
-      };
-    }
-  }
-  alignCache.set(key, resolver);
-  return resolver;
 }
 
 /**
@@ -3776,9 +3617,6 @@ function aligner(session, teachFrames) {
  * 点任意一格就跳到那一格对应的时间点，也就是"跳到对应的片段"。
  */
 const RIBBON_CELLS = 6;
-
-/* 夹角法量程：同一视频错位 200ms 约 89.7%，完全不同的舞蹈约 44%，所以 70% 作为「跟随良好」的分界 */
-const FOLLOW_GOOD_RATIO = 0.7;
 
 /** 平均跟随度：≥90% 绿、<90% 红；没有数值时保持中性色 */
 function paintMatchScore(el, text, ratio) {
@@ -3865,58 +3703,40 @@ async function renderErrorRibbon(session) {
     updateRibbonHead(replayTime());
   };
 
-  if (!session?.frames?.length || !session.video_id) {
+  if (!session?.id || !session.video_id) {
     idleBlocks('--');
     return;
   }
 
-  let teachFrames = [];
-  try {
-    teachFrames = await getTeachFramesFor(session.video_id);
-  } catch {
-    teachFrames = [];
-  }
-  if (!teachFrames.length) {
-    idleBlocks('骨架未就绪');
+  const follow = await getFollow(session);
+  if (!follow?.buckets?.length) {
+    // 帧数太少（早期软件渲染下一条 7 秒的录制只剩几帧）后端会拒绝评分，
+    // 这时说"骨架未就绪"会误导，直接点明原因
+    const density = (session.frame_count || session.frames?.length || 0) / Math.max(session.duration || 0, 0.1);
+    idleBlocks(density < 6 ? '该回放帧数过少，无法评分' : '骨架未就绪');
     return;
   }
 
-  const duration = session.duration || session.frames.at(-1)?.t || 0;
-  const start = session.teach_start ?? 0;
-  const rate = session.teach_rate || 1;
-  const align = aligner(session, teachFrames);
-  const teachEnd = teachFrames[teachFrames.length - 1].t;
-  let sum = 0;
-  let count = 0;
-
-  const cells = Array.from({ length: BUCKETS }, (_, bucket) => {
-    const t = (duration * (bucket + 0.5)) / BUCKETS;
-    const record = poseAt(session.frames, t);
-    const refT = start + align(t) * rate;
-    const reference = refT >= 0 && refT <= teachEnd ? poseAt(teachFrames, refT) : null;
-    const similarity = record?.pose && reference?.pose ? poseSimilarity(record.pose, reference.pose) : null;
-    const scored = typeof similarity === 'number';
-    if (scored) {
-      sum += similarity;
-      count += 1;
-    }
-    const good = scored && similarity >= FOLLOW_GOOD_RATIO;
+  const duration = session.duration || session.frames?.at(-1)?.t || follow.buckets.at(-1)?.t || 0;
+  const cells = follow.buckets.map((bucket) => {
+    const scored = typeof bucket.s === 'number';
+    const good = scored && bucket.s >= FOLLOW_GOOD_RATIO;
     return {
-      t,
+      t: bucket.t,
       good,
       bad: scored && !good,
       idle: !scored,
-      label: scored ? `${good ? '跟随良好' : '需要纠正'} ${Math.round(similarity * 100)}%` : '无骨架数据',
+      label: scored ? `${good ? '跟随良好' : '需要纠正'} ${Math.round(bucket.s * 100)}%` : '无骨架数据',
     };
   });
 
   replayBlocks = [{ seg: 0, start: 0, end: duration, cells }];
   ribbon.innerHTML = ribbonMarkup(replayBlocks);
-  const average = count ? sum / count : NaN;
+  const scored = follow.scored > 0;
   paintMatchScore(
     score,
-    count ? `平均跟随度 ${Math.round(average * 100)}%` : '--',
-    Number.isFinite(average) ? average : undefined
+    scored ? `平均跟随度 ${Math.round(follow.ratio * 100)}%` : '--',
+    scored ? follow.ratio : undefined
   );
   updateRibbonHead(replayTime());
 }

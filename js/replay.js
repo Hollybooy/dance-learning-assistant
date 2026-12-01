@@ -11,6 +11,7 @@ import {
   mapPose,
   mapShadowRect,
   poseAt,
+  smoothPose,
   flipX,
   parseMaskBin,
   createMaskCache,
@@ -18,6 +19,38 @@ import {
 import { mediaUrl } from './config.js';
 
 const PRELOAD_AHEAD = 36;
+
+// 回放帧率（30fps）低于屏幕刷新率（60fps），直接按帧画就是"一顿一顿 + 关节跳"。
+// 先按时间在相邻两帧之间插值，再做一次指数平滑；可见度的平滑更慢（见 smoothPose），
+// 关节才不会在阈值附近一亮一灭。
+const POSE_SMOOTH = 0.62;
+const SNAP_THRESHOLD = 0.25;
+
+/** 两帧骨架按 alpha 线性插值（visibility 一起插，避免中途出现无可见度的点） */
+function lerpPose(from, to, alpha) {
+  if (!from) return to;
+  if (!to) return from;
+  const out = new Array(to.length);
+  for (let i = 0; i < to.length; i += 1) {
+    const a = from[i];
+    const b = to[i];
+    if (!a) out[i] = b ? [...b] : b;
+    else if (!b) out[i] = [...a];
+    else {
+      out[i] = [
+        a[0] + (b[0] - a[0]) * alpha,
+        a[1] + (b[1] - a[1]) * alpha,
+        a[2] + (b[2] - a[2]) * alpha,
+        (a[3] ?? 0) + ((b[3] ?? 0) - (a[3] ?? 0)) * alpha,
+      ];
+    }
+  }
+  return out;
+}
+
+function clonePose(pose) {
+  return pose ? pose.map((point) => (point ? [...point] : point)) : null;
+}
 
 export class ReplayPlayer {
   constructor({ canvas, seekBar, timeLabel, playButton, getTeachFrames, getTeachMasks, onState }) {
@@ -79,6 +112,11 @@ export class ReplayPlayer {
     this.teachMaskFrames = null;
     this._selfMaskBmp = null;
     this._teachMaskBmp = null;
+    // 换了回放：清掉上一条的平滑状态，否则首帧会从别人的姿势慢慢追过来
+    this._smoothAt = null;
+    this._smoothPose = null;
+    this._teachSmoothAt = null;
+    this._teachSmoothPose = null;
 
     if (session.video_id) {
       try {
@@ -148,6 +186,47 @@ export class ReplayPlayer {
     return lo;
   }
 
+  /**
+   * 回放骨架：相邻帧按时间插值 + 指数平滑。
+   *
+   * 录制是 30fps、屏幕是 60fps，直接按帧画就是"关节每两帧跳一次"；
+   * 再叠上关键点本身的抖动和可见度的阈值效应，看起来就是骨头一直在闪。
+   */
+  _poseForDraw(t, index) {
+    const frames = this.frames;
+    const entry = frames[Math.max(0, index)];
+    if (!entry?.pose) {
+      this._smoothAt = null;
+      this._smoothPose = null;
+      return null;
+    }
+    const next = frames[index + 1];
+    let target = entry.pose;
+    if (next?.pose && next.t > entry.t) {
+      const alpha = Math.min(1, Math.max(0, (t - entry.t) / (next.t - entry.t)));
+      target = lerpPose(entry.pose, next.pose, alpha);
+    }
+    // 跳转（拖动进度条、循环回开头）时直接对齐，不要拖着上一段的姿势慢慢追
+    const snap =
+      this._smoothAt == null || Math.abs(t - this._smoothAt) > SNAP_THRESHOLD || t < this._smoothAt;
+    this._smoothAt = t;
+    this._smoothPose =
+      snap || !this._smoothPose ? clonePose(target) : smoothPose(this._smoothPose, target, POSE_SMOOTH);
+    return this._smoothPose;
+  }
+
+  /** 教学骨架同样做时间平滑，虚线轮廓才不会一跳一跳 */
+  _teachPoseForDraw(t, pose) {
+    const snap =
+      this._teachSmoothAt == null ||
+      Math.abs(t - this._teachSmoothAt) > SNAP_THRESHOLD ||
+      t < this._teachSmoothAt;
+    this._teachSmoothAt = t;
+    this._teachSmoothPose =
+      snap || !this._teachSmoothPose ? clonePose(pose) : smoothPose(this._teachSmoothPose, pose, POSE_SMOOTH);
+    return this._teachSmoothPose;
+  }
+
   _teachTime(t) {
     const s = this.session;
     const lastT = this.teachFrames.at(-1)?.t ?? 0;
@@ -185,8 +264,9 @@ export class ReplayPlayer {
       ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
     }
 
+    const pose = this._poseForDraw(this.playhead, Math.max(0, index));
     const rect = { x: 0, y: 0, w: canvas.width, h: canvas.height };
-    if (entry.pose) {
+    if (pose) {
       // 自己的人物阴影（录制时保存的人物分割掩码）
       if (this.showShadow && this.maskFrames) {
         const maskData = this.maskFrames[entry.i - 1] ?? null;
@@ -199,7 +279,7 @@ export class ReplayPlayer {
         if (activeMask) drawShadow(ctx, activeMask, rect, '#00e5a0', 0.35);
         else this._scheduleRedraw();
       }
-      drawPose(ctx, entry.pose, rect, {
+      drawPose(ctx, pose, rect, {
         color: '#00e5a0',
         lineWidth: 3,
         alpha: 0.8,
@@ -208,12 +288,12 @@ export class ReplayPlayer {
       });
     }
 
-    if (this.showTeach && entry.pose && this.teachFrames.length) {
+    if (this.showTeach && pose && this.teachFrames.length) {
       const teachFrame = poseAt(this.teachFrames, this._teachTime(entry.t));
       if (teachFrame?.pose) {
-        const flippedTeach = flipX(teachFrame.pose);
+        const flippedTeach = flipX(this._teachPoseForDraw(this._teachTime(entry.t), teachFrame.pose));
         // 教学骨架先翻转到镜像视角，再映射到录制画面上，左右方向与实际动作一致
-        const mapped = mapPose(flippedTeach, rect, entry.pose, rect);
+        const mapped = mapPose(flippedTeach, rect, pose, rect);
         if (mapped) {
           // 教学人物阴影：同样翻转后按人体尺度映射
           if (this.showShadow && this.teachMaskFrames && teachFrame.i != null) {
@@ -223,7 +303,7 @@ export class ReplayPlayer {
               : null;
             if (bitmap) this._teachMaskBmp = bitmap;
             const activeMask = bitmap || this._teachMaskBmp;
-            const shadowRect = mapShadowRect(flippedTeach, rect, entry.pose, rect);
+            const shadowRect = mapShadowRect(flippedTeach, rect, pose, rect);
             if (activeMask && shadowRect) {
               drawShadow(ctx, activeMask, shadowRect, '#ff5c8a', 0.22, true);
             }

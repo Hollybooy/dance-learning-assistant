@@ -160,6 +160,10 @@ class SessionStore:
 
     @staticmethod
     def list() -> List[Dict[str, Any]]:
+        # 评分算法改版后 meta.json 里的旧结果不能再给前端用，直接摘掉，
+        # 前端会去 /api/sessions/{id}/follow 重新算
+        from .follow_score import SCORE_VERSION
+
         items: List[Dict[str, Any]] = []
         if not SessionStore.root.exists():
             return items
@@ -167,9 +171,13 @@ class SessionStore:
             meta_path = folder / "meta.json"
             if folder.is_dir() and meta_path.exists():
                 try:
-                    items.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 except json.JSONDecodeError:
                     continue
+                follow = meta.get("follow")
+                if isinstance(follow, dict) and follow.get("version") != SCORE_VERSION:
+                    meta.pop("follow", None)
+                items.append(meta)
         items.sort(key=lambda m: m.get("created_at", ""), reverse=True)
         return items
 
@@ -179,6 +187,12 @@ class SessionStore:
         if not meta_path.exists():
             return None
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        # 同 list()：旧版评分结果作废，交给 /follow 重算
+        from .follow_score import SCORE_VERSION
+
+        follow = meta.get("follow")
+        if isinstance(follow, dict) and follow.get("version") != SCORE_VERSION:
+            meta.pop("follow", None)
         poses_path = SessionStore.root / session_id / "poses.json"
         if poses_path.exists():
             meta["frames"] = json.loads(poses_path.read_text(encoding="utf-8")).get(

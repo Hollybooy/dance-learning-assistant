@@ -51,8 +51,9 @@ function inFrame(point) {
 /**
  * 连线强度：0~1 连续值。可见度越高越实，不再分成 0/0.5/1 三档——
  * 三档在阈值附近抖动时会让整条线段忽明忽暗，是"骨架闪"的主要来源。
+ * 导出给 tools/flicker_check.mjs 做前后对比，业务代码请勿在外部依赖具体曲线。
  */
-function strength(point) {
+export function strength(point) {
   if (!point || !inFrame(point)) return 0;
   const v = point[3] ?? 1;
   if (v <= WEAK_VISIBILITY) return 0;
@@ -218,7 +219,9 @@ export function drawPose(ctx, pose, rect, options = {}) {
     const neckAlpha = alpha * Math.min(strength(pose[11]), strength(pose[12]));
     for (const shoulder of [11, 12]) {
       const p = pose[shoulder];
-      if (!onScreen(p)) continue;
+      // 用 strength() 而不是 onScreen()：可见度在阈值附近抖动时，
+      // 硬开关会让这根线整根消失再出现，看起来就是"骨头在闪"
+      if (!p || strength(p) <= 0) continue;
       const [sx, sy] = toXY(p);
       ctx.globalAlpha = neckAlpha;
       ctx.beginPath();

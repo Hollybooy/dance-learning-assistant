@@ -1938,16 +1938,19 @@ body.is-home .home-dock { display: block; }
   overflow: hidden;
   background: #070a0d;
 }
+/* 暂停时控制条盖住画面底部，靠下方 is-idle 的自动淡出解决，画面本身始终吃满舞台 */
 .replay.is-split .replay__lane { border-radius: 18px; }
 
+/* 回放画面：占满整个舞台（等比缩放，留黑边），不再按录制分辨率原样摆一个"小窗口"。
+   录制分辨率只有 480 长边，放大后略有柔化，但看得清动作远比像素锐利重要。
+   暂停时控制条会挡住腿，所以舞台的可用高度从 --replay-dock-h 里减掉；
+   播放中控制条会自己淡出，画面立刻恢复满屏。 */
 #replay-canvas {
   position: absolute;
   inset: 0;
-  margin: auto;
-  max-width: 100%;
-  max-height: 100%;
-  width: auto;
-  height: auto;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   display: block;
 }
 
@@ -2117,8 +2120,8 @@ body.is-home .home-dock { display: block; }
   box-shadow: var(--shadow-md);
   backdrop-filter: none;
 }
-/* 播放中且鼠标静止 2.4s：控件淡出，把整块画面还给视频 */
-.replay.is-cinema.is-playing.is-idle .replay__dock {
+/* 鼠标静止 2.4s：控件淡出，把整块画面还给视频（播放中和暂停都生效，动鼠标立刻回来） */
+.replay.is-cinema.is-idle .replay__dock {
   opacity: 0;
   transform: translateY(20px);
   pointer-events: none;

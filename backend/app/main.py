@@ -53,6 +53,25 @@ def _warmup_pose_engine() -> None:
     live_pose_engine.reset_perf()
 
 
+def _warm_follow_scores() -> None:
+    """后台补齐历史回放的跟随度缓存（每条 ~0.1~0.4s），History 的进度条才不会空着。"""
+    from .services.follow_score import SCORE_VERSION, score_session
+    from .services.session_store import session_store
+
+    for item in session_store.list():
+        if not item.get("video_id"):
+            continue
+        cached = item.get("follow") or {}
+        if cached.get("version") == SCORE_VERSION:
+            continue
+        try:
+            score_session(item["id"])
+        except Exception:  # noqa: BLE001
+            logging.getLogger("dancemate.score").exception(
+                "回放跟随度计算失败：%s", item.get("id")
+            )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_dirs()
@@ -63,6 +82,8 @@ async def lifespan(_: FastAPI):
     if TTS_BACKEND == "kokoro":
         # 后台加载 Kokoro（首次还可能要下 350MB），不拖慢启动；未就绪时前端用浏览器语音
         threading.Thread(target=tts.warm, name="tts-warm", daemon=True).start()
+    # 历史回放的跟随度缓存放在后台补，不阻塞启动
+    threading.Thread(target=_warm_follow_scores, name="score-warm", daemon=True).start()
     await voice_assistant.start()
     yield
     voice_assistant.stop()
