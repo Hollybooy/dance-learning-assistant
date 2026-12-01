@@ -61,6 +61,10 @@ const SETTINGS_KEY = 'danceplus_settings_v1';
 const PERF_KEY = 'danceplus_perf_hud_v1'; // 性能面板是调试项，单独存，避免沿用旧配置里的 true
 const FRIENDS_KEY = 'danceplus_friends_v1';
 const PROFILE_STATS_KEY = 'danceplus_profile_stats_v1';
+/** 统计口径版本：改了「算什么」就 +1，旧累加器作废（避免脏数据带进新口径）。 */
+const STATS_VERSION = 2;
+/** counted 只保留最近这么多条 id，防止 localStorage 无限增长。 */
+const STATS_MAX_COUNTED = 800;
 const PLAYBACK_RATES = [0.75, 0.9, 1, 1.25, 1.5];
 const ROUTES = ['cover', 'home', 'classes', 'class', 'learning', 'history', 'about', 'correct', 'profile'];
 const STAGE_ROUTES = new Set(['learning', 'correct']);
@@ -207,8 +211,8 @@ function loadFriends() {
  */
 function loadProfileStats() {
   const saved = readJson(PROFILE_STATS_KEY, null);
-  // 旧版本存的是随机演示数字、没有 counted 字段：直接丢掉，从当前回放重新累计
-  const legacy = !Array.isArray(saved?.counted);
+  // v2 起只统计真实回放（示例数据不计入），版本不符就整份重来
+  const legacy = saved?.v !== STATS_VERSION || !Array.isArray(saved?.counted);
   const total = Number(saved?.total);
   const master = Number(saved?.master);
   return {
@@ -216,6 +220,11 @@ function loadProfileStats() {
     master: !legacy && Number.isFinite(master) && master > 0 ? master : 0,
     counted: legacy ? [] : saved.counted.filter((id) => typeof id === 'string'),
   };
+}
+
+/** 示例回放（前端占位数据）不算学习记录，统计时跳过。 */
+function isRealSession(session) {
+  return Boolean(session) && !session.demo;
 }
 
 function saveFriends() {
@@ -4013,7 +4022,8 @@ function accumulateStats() {
   const counted = new Set(acc.counted);
   let changed = false;
   for (const session of state.sessions || []) {
-    const id = session?.id;
+    if (!isRealSession(session)) continue; // 示例回放不计入学习时长
+    const id = session.id;
     if (!id || counted.has(id)) continue;
     const seconds = Math.max(0, Number(session.duration) || 0);
     acc.total += seconds;
@@ -4023,8 +4033,8 @@ function accumulateStats() {
   }
   if (changed) {
     // 只保留最近的 id，防止 localStorage 无限膨胀
-    acc.counted = Array.from(counted).slice(-800);
-    writeJson(PROFILE_STATS_KEY, acc);
+    acc.counted = Array.from(counted).slice(-STATS_MAX_COUNTED);
+    writeJson(PROFILE_STATS_KEY, { v: STATS_VERSION, total: acc.total, master: acc.master, counted: acc.counted });
   }
   return acc;
 }
@@ -4034,8 +4044,8 @@ function profileStats() {
   return {
     total: acc.total,
     master: acc.master,
-    // 练习视频 = 当前还在的回放（删掉的自动出列）
-    count: (state.sessions || []).length,
+    // 练习视频 = 当前还在的真实回放（删掉的自动出列，示例数据不算）
+    count: (state.sessions || []).filter(isRealSession).length,
     // 收藏 = 课程收藏 + 回放收藏，取消收藏后立刻减少
     favs: (state.favs?.videos?.length || 0) + (state.favs?.sessions?.length || 0),
   };
