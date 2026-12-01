@@ -55,6 +55,10 @@ class OnnxPoseEngine:
     # 挪位了——先按比例放宽再送进模型（放宽几乎零成本，等比普通重检出更省）
     ROI_EXPAND_AFTER_MISSES = 3
     ROI_EXPAND_FACTOR = 1.18
+    # 可信度守门：把关键点投到同一帧的人体掩码上，落在人外面的比例超过阈值就判这次推理
+    # 不可信（表现为骨架飘到天花板/空气里），强制重检一次；仍不可信就当丢帧处理。
+    GUARD_MIN_JOINTS = 6
+    GUARD_OUTSIDE_RATIO = 0.35
 
     def __init__(
         self,
@@ -89,6 +93,7 @@ class OnnxPoseEngine:
         self._person_hold = 0
         self._detect_misses = 0
         self._rescue_hits = 0
+        self._guard_hits = 0
         self._pose_miss_streak = 0
         self._miss_frames = 0
         self._lock = threading.Lock()
@@ -186,6 +191,35 @@ class OnnxPoseEngine:
         self._person = persons[int(np.argmax(persons[:, 12]))]
         return self._person
 
+    def _pose_looks_right(self, result) -> bool:
+        """关键点是否落在本次推理给出的人体掩码里。
+
+        模型偶尔会把天花板灯带、背景墙当成"人"，回出来的骨架整块飘在画面上方；
+        这种时候掩码（分割头）通常还是对着真人的，两者一比对就能识别出来。
+        守门只做一次 160×160 的掩码命中检查，单帧不到 0.1ms。
+        """
+        mask = result[3]
+        landmarks = result[1]
+        if mask is None or landmarks is None:
+            return True
+        height, width = mask.shape[:2]
+        if height < 8 or width < 8:
+            return True
+        solid = cv2.dilate((mask > 127).astype(np.uint8), np.ones((5, 5), np.uint8))
+        inside = total = 0
+        for index in range(11, 29):  # 只看躯干四肢，脸部点对掩码太敏感
+            x, y, _z, visibility, _presence = landmarks[index]
+            if visibility < 0.3:
+                continue
+            total += 1
+            px = int(round(float(x)))
+            py = int(round(float(y)))
+            if 0 <= px < width and 0 <= py < height and solid[py, px]:
+                inside += 1
+        if total < self.GUARD_MIN_JOINTS:
+            return True
+        return (total - inside) / total <= self.GUARD_OUTSIDE_RATIO
+
     def _infer(self, frame_bgr: np.ndarray):
         """推理入口：单帧出错（DML 偶发 0x80004005 等）时退回上一帧骨架，避免整条链路卡住。"""
         started = time.perf_counter()
@@ -222,6 +256,7 @@ class OnnxPoseEngine:
         self._detect_misses = 0
         self._pose_misses = 0
         self._rescue_hits = 0
+        self._guard_hits = 0
 
     def _infer_inner(self, frame_bgr: np.ndarray):
         self._ensure_model()
@@ -246,6 +281,14 @@ class OnnxPoseEngine:
                         self._rescue_hits += 1
                         break
             if result is not None:
+                # 关键点必须落在人身上：掩码和关键点来自同一次推理，两者对不上说明
+                # ROI 已经跟丢（常见于镜头里有大片天花板/背景灯带），这时候宁可重检
+                if not self._pose_looks_right(result):
+                    self._guard_hits += 1
+                    result = None
+                    self._person = None
+                    self._since_detect = 0
+                    continue
                 break
             self._person = None
             self._since_detect = 0
@@ -337,6 +380,7 @@ class OnnxPoseEngine:
             "detect_misses": self._detect_misses,
             "pose_misses": self._pose_misses,
             "rescue_hits": self._rescue_hits,
+            "guard_hits": self._guard_hits,
             "hit_rate": round(1 - self._miss_frames / frames, 3) if frames else 0.0,
         }
 

@@ -211,11 +211,16 @@ class MPPose:
             center_bbox + new_half_size])
 
         # invert rotation for mask
+        # 关键点用的是 rotation_matrix 的逆变换（绕髋部旋转中心），掩码这里必须用同一套变换。
+        # 之前掩码是绕「裁剪框中心」按 -angle 转回去的：舞者一倾斜、髋部又不在框中心时，
+        # 掩码和骨架就会各转各的，屏幕上表现为"骨架飘到天花板上、阴影还留在人身上"。
         mask = mask[0].reshape(256, 256) # shape: (1, 256, 256, 1) -> (256, 256)
-        invert_rotation_matrix = cv.getRotationMatrix2D((mask.shape[1]/2, mask.shape[0]/2), -angle, 1.0)
-        invert_rotation_mask = cv.warpAffine(mask, invert_rotation_matrix, (mask.shape[1], mask.shape[0]))
-        # enlarge mask
-        invert_rotation_mask = cv.resize(invert_rotation_mask, wh_rotated_person_bbox)
+        invert_rotation_mask = cv.resize(mask, wh_rotated_person_bbox)
+        invert_rotation_mask = cv.warpAffine(
+            invert_rotation_mask,
+            cv.invertAffineTransform(rotation_matrix),
+            wh_rotated_person_bbox,
+        )
         # crop and pad mask
         min_w, min_h = -np.minimum(pad_bias, 0)
         left, top = np.maximum(pad_bias, 0)

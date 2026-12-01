@@ -39,6 +39,10 @@ from app.services.pose_engine import PoseStabilizer  # noqa: E402
 
 LONG_SIDE = 480
 JPEG_QUALITY = 62
+# 送进姿态网络的分辨率。回放画面存 480 长边就够了，但「存多大」和「算多准」是两件事：
+# 全身都在画面里、离镜头又远的视频（舞蹈教室、客厅全景），按 480 送进去人只有一百多像素高，
+# 检测框和关节都会飘——膝盖/脚踝经常落到空气或者天花板上。原始分辨率送进去明显更准。
+DETECT_LONG_SIDE = 1280
 
 
 class FrameClock:
@@ -73,6 +77,17 @@ def resize_frame(frame, long_side: int = LONG_SIDE):
     return cv2.resize(frame, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
 
 
+def leg_coverage(pose) -> int:
+    """返回这一帧里「髋-膝-踝」两端都可信的腿有几条（0~2），用来衡量识别质量。"""
+    if not pose:
+        return 0
+    count = 0
+    for knee, ankle in ((25, 27), (26, 28)):
+        if pose[knee][3] > 0.3 and pose[ankle][3] > 0.3:
+            count += 1
+    return count
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", required=True, help="源视频路径")
@@ -85,6 +100,12 @@ def main() -> None:
     ap.add_argument("--segment-start", type=float, default=None)
     ap.add_argument("--segment-end", type=float, default=None)
     ap.add_argument("--max-seconds", type=float, default=0.0)
+    ap.add_argument(
+        "--detect-long-side",
+        type=float,
+        default=DETECT_LONG_SIDE,
+        help="送进姿态网络的长边像素（0 = 原始分辨率）。默认 1280，明显比按 480 送更准",
+    )
     args = ap.parse_args()
 
     fps = args.fps or float(RECORD_FPS)
@@ -112,6 +133,7 @@ def main() -> None:
 
     step = source_fps / fps
     poses = []
+    legs_ok = 0
     started = time.time()
     index = 0
     masks_buf = open(out / "masks.bin", "wb")
@@ -135,9 +157,13 @@ def main() -> None:
             index += 1
             (out / "frames" / f"{index:05d}.jpg").write_bytes(jpeg)
 
-            pose, mask = engine.estimate_sync_with_mask(small)
+            # 存盘用 480 的副本，推理用原始分辨率（只降不升）
+            source = frame if args.detect_long_side <= 0 else resize_frame(frame, int(args.detect_long_side))
+            pose, mask = engine.estimate_sync_with_mask(source)
             pose = stabilizer.filter(pose)
             poses.append({"i": index, "t": round(index / fps, 3), "pose": pose})
+            if leg_coverage(pose) == 2:
+                legs_ok += 1
             masks_buf.write(struct.pack("<I", len(mask or b"")))
             masks_buf.write(mask or b"")
 
@@ -180,6 +206,7 @@ def main() -> None:
     size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
     print(
         f"完成 {session_id}：{index} 帧，空骨架 {empty}，"
+        f"双腿完整 {legs_ok}/{index}（{legs_ok / max(index, 1) * 100:.1f}%），"
         f"{size / 1e6:.1f}MB，耗时 {elapsed:.1f}s"
     )
 
