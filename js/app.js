@@ -128,6 +128,7 @@ const state = {
   statsAcc: loadProfileStats(),
   overlayMode: false,
   arcIndex: 0,
+  arcPos: 0, // 轮播的连续位置（拖拽时是小数值）
   arcTimer: 0,
   dockVisible: false,
 };
@@ -918,13 +919,18 @@ function renderHome() {
 const DEFAULT_CLASSES_BG =
   'https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt=bright%20minimal%20dance%20studio%20interior%20with%20wooden%20floor%20and%20large%20mirrors%2C%20soft%20daylight%2C%20empty%20room%2C%20architectural%20photography&image_size=landscape_16_9';
 
-function arcOffset(index) {
-  const total = state.localCourses.length;
-  const half = Math.floor(total / 2);
-  let offset = index - state.arcIndex;
-  while (offset < -half) offset += total;
-  while (offset > half) offset -= total;
-  return offset;
+function arcTotal() {
+  return state.localCourses.length || 0;
+}
+
+/** 把「第几张 - 当前位置」折算到最近的那一圈，返回值落在 [-total/2, total/2]。 */
+function arcWrap(offset, total) {
+  if (!total) return 0;
+  const half = total / 2;
+  let d = offset;
+  while (d < -half) d += total;
+  while (d > half) d -= total;
+  return d;
 }
 
 function renderArc() {
@@ -950,11 +956,9 @@ function renderArc() {
     `;
     card.addEventListener('click', () => {
       if (Date.now() - arcDragMovedAt < 320) return; // 拖拽松手后的误触
-      if (arcOffset(index) === 0) openCourse(video.id);
-      else {
-        state.arcIndex = index;
-        updateArc();
-      }
+      const d = arcWrap(index - state.arcPos, arcTotal());
+      if (Math.abs(d) < 0.5) openCourse(video.id);
+      else focusArc(index);
     });
     stage.appendChild(card);
 
@@ -962,25 +966,25 @@ function renderArc() {
     dot.type = 'button';
     dot.className = 'arc__dot';
     dot.setAttribute('aria-label', `切换到 ${video.title}`);
-    dot.addEventListener('click', () => {
-      state.arcIndex = index;
-      updateArc();
-    });
+    dot.addEventListener('click', () => focusArc(index));
     dots.appendChild(dot);
   });
   updateArc(true); // 首次排布不要过渡：否则卡片会从舞台左上角飞出来
 }
 
-const ARC_STEP = 17; // 相邻两档之间的角度（度）
-const ARC_MAX = 3; // 最多看到中心两侧各 3 档（共 7 张）
+const ARC_INTERVAL_MS = 4600; // 自动轮播间隔
+const ARC_MAX_VISIBLE = 2.7; // 超过这个档位就淡出，卡片不会飞出舞台
 let arcDragMovedAt = 0;
 let arcRelayoutTimer = 0;
+let arcTilt = 0; // 指针在舞台上的横向偏移（-1~1），用来做一点点视差
+let arcTiltFrame = 0;
 
 /**
- * 扇形几何：圆心落在舞台右侧之外，卡片沿左侧圆弧一张张排开。
- * θ = 档位 × 每档角度；卡片中心 = 圆心 + R·(-cosθ, -sinθ)，
- * 越靠外（|θ| 越大）卡片越小、透明度越低——和设计稿 1440×1024 里的坐标一致：
- * 圆心大约在画面右侧再往外 0.3 个画面宽处，半径 ≈ 0.55 个画面高。
+ * 3D 轮播的几何。
+ *
+ * 卡片沿一条水平的弧线排开：中间那张最大、正对镜头，两侧依次后退（translateZ）、
+ * 转向（rotateY）并下沉一点（y 随档位增长），形成一个浅碗状的 coverflow。
+ * state.arcPos 是连续值——拖拽时卡片跟着手指走，松手再吸附到最近的整数档。
  */
 function arcMetrics() {
   const stage = $('arc-stage');
@@ -988,24 +992,28 @@ function arcMetrics() {
   const wide = stage.clientWidth || 760;
   const tall = stage.clientHeight || 420;
   const narrow = wide < 620;
-  const step = narrow ? 14 : ARC_STEP;
-  // 主卡高度按舞台高取，宽高比 301:169（设计稿里那张最大的卡）
-  const cardH = Math.round(Math.min(Math.max(tall * (narrow ? 0.17 : 0.2), narrow ? 88 : 112), narrow ? 132 : 188));
+  // 主卡高度按舞台高取，宽高比 301:169（和原来那张中心卡一致，只是略放大一点）
+  const cardH = Math.round(Math.min(Math.max(tall * (narrow ? 0.24 : 0.28), narrow ? 96 : 132), narrow ? 168 : 236));
   const cardW = Math.round(cardH * (301 / 169));
-  // 半径同时受高和宽约束：先用「最外侧那张卡刚好不出上下边」反解一个上限，
-  // 再和宽、高的经验值取小——这样视口怎么变，扇形都不会被舞台边缘切掉。
-  const maxRad = (ARC_MAX * step * Math.PI) / 180;
-  const fitR = (tall / 2 - cardH * 0.62) / Math.sin(maxRad);
-  const radius = Math.round(Math.max(170, Math.min(tall * 0.56, wide * 0.9, fitR)));
-  // 圆心：让中心卡停在舞台宽度 66% 的位置（扇形整体贴右，左侧留给标题）
-  const cx = Math.round(wide * 0.66 + radius);
-  const cy = Math.round(tall * 0.52);
-  return { wide, tall, step, cardW, cardH, radius, cx, cy };
+  // 档间距：小于卡片宽度，让两侧的卡片彼此压着一点，层次更明显
+  const spacing = Math.round(cardW * (narrow ? 0.5 : 0.54));
+  // 主卡中心略偏右：左侧留给大标题
+  const cx = Math.round(wide * (narrow ? 0.5 : 0.54));
+  const cy = Math.round(tall * 0.5);
+  const drop = Math.round(cardH * 0.14); // 越往两侧越往下沉，弧线才成立
+  const depth = Math.round(cardW * 0.42); // 每一档往镜头后面退多少
+  return { wide, tall, cardW, cardH, spacing, cx, cy, drop, depth };
 }
 
-function arcScale(deg) {
-  // 角度越大越小；17° ≈ 0.71、34° ≈ 0.55、51° ≈ 0.45
-  return 1 / (1 + Math.abs(deg) / 42);
+function arcScale(d) {
+  return Math.max(0.46, 1 / (1 + Math.abs(d) * 0.2));
+}
+
+/** 档位 → 横向偏移：外侧一档半以后开始压缩，卡片不会一路顶到舞台边上。 */
+function arcSpread(d) {
+  const abs = Math.min(Math.abs(d), ARC_MAX_VISIBLE);
+  const eased = Math.min(abs, 1.6) + Math.max(0, abs - 1.6) * 0.5;
+  return Math.sign(d) * eased;
 }
 
 function updateArc(fresh) {
@@ -1017,32 +1025,48 @@ function updateArc(fresh) {
   stage.style.setProperty('--arc-w', `${metrics.cardW}px`);
   stage.style.setProperty('--arc-h', `${metrics.cardH}px`);
 
+  const total = arcTotal();
+  const cx = metrics.cx + arcTilt * metrics.wide * 0.016;
+  let activeIndex = 0;
+  let nearest = Infinity;
+
   $$('#arc-stage .arc-card').forEach((card) => {
     const index = Number(card.dataset.index);
-    const offset = arcOffset(index);
-    const abs = Math.abs(offset);
-    const deg = offset * metrics.step;
-    const theta = (deg * Math.PI) / 180;
-    const scale = arcScale(deg);
-    // 圆心在右侧，卡片在圆心左边 → x = cx - R·cosθ；θ 为正时在圆心上方 → y = cy - R·sinθ
-    const x = metrics.cx - metrics.radius * Math.cos(theta);
-    const y = metrics.cy - metrics.radius * Math.sin(theta);
+    const d = arcWrap(index - state.arcPos, total);
+    const abs = Math.abs(d);
+    const clamped = Math.max(-ARC_MAX_VISIBLE, Math.min(ARC_MAX_VISIBLE, d));
+    const x = cx + arcSpread(d) * metrics.spacing;
+    // 档位越远越往下沉一点点，形成一条浅浅的弧
+    const y = metrics.cy + Math.pow(Math.min(abs, 3) / 3, 1.7) * metrics.drop;
+    const z = -abs * metrics.depth;
+    const ry = Math.max(-58, Math.min(58, clamped * 21));
+    const rz = Math.max(-8, Math.min(8, clamped * 2.4));
 
     card.style.setProperty('--tx', `${Math.round(x - metrics.cardW / 2)}px`);
     card.style.setProperty('--ty', `${Math.round(y - metrics.cardH / 2)}px`);
-    card.style.setProperty('--rot', `${Math.round(deg)}deg`);
-    card.style.setProperty('--s', scale.toFixed(3));
-    card.style.zIndex = String(60 - abs);
-    card.style.opacity = abs > ARC_MAX ? '0' : '1';
-    card.style.pointerEvents = abs > ARC_MAX ? 'none' : 'auto';
-    card.classList.toggle('is-active', offset === 0);
+    card.style.setProperty('--tz', `${Math.round(z)}px`);
+    card.style.setProperty('--ry', `${ry.toFixed(1)}deg`);
+    card.style.setProperty('--rz', `${rz.toFixed(1)}deg`);
+    card.style.setProperty('--s', arcScale(d).toFixed(3));
+    // 1.6 档以内保持全亮，再往外线性淡出（舞台边上的卡片直接消失，不露切口）
+    card.style.opacity = String(Math.max(0, Math.min(1, 1 - Math.max(0, abs - 1.6) * 1.2)));
+    card.style.pointerEvents = abs > ARC_MAX_VISIBLE ? 'none' : 'auto';
+    card.style.zIndex = String(80 - Math.round(abs * 12));
+    card.classList.toggle('is-active', abs < 0.5);
+    card.classList.toggle('is-near', abs < 1.8);
+    if (abs < nearest) {
+      nearest = abs;
+      activeIndex = index;
+    }
   });
+
+  if (total) state.arcIndex = ((activeIndex % total) + total) % total;
 
   $$('#arc-dots .arc__dot').forEach((dot, index) => {
     dot.classList.toggle('is-active', index === state.arcIndex);
   });
   if ($('arc-counter')) {
-    $('arc-counter').textContent = `${String(state.arcIndex + 1).padStart(2, '0')} / ${String(state.localCourses.length).padStart(2, '0')}`;
+    $('arc-counter').textContent = `${String(state.arcIndex + 1).padStart(2, '0')} / ${String(total || 0).padStart(2, '0')}`;
   }
   if (fresh) {
     void stage.offsetWidth; // 强制回流，让落位先生效
@@ -1050,10 +1074,28 @@ function updateArc(fresh) {
   }
 }
 
-function moveArc(direction) {
-  const total = state.localCourses.length;
+/** 切到某一档（例如点了侧边的卡片或圆点），沿最近的方向转过去。 */
+function focusArc(index) {
+  const total = arcTotal();
   if (!total) return;
-  state.arcIndex = (state.arcIndex + direction + total) % total;
+  const turns = Math.round((state.arcPos - index) / total);
+  state.arcPos = index + turns * total;
+  updateArc();
+  startArc();
+}
+
+/** 松手吸附：把连续位置收成整数，顺手吃掉一点惯性。 */
+function snapArc(velocity = 0) {
+  if (!arcTotal()) return;
+  const glide = Math.max(-0.5, Math.min(0.5, velocity));
+  state.arcPos = Math.round(state.arcPos + glide);
+  updateArc();
+  startArc();
+}
+
+function moveArc(direction) {
+  if (!arcTotal()) return;
+  state.arcPos = Math.round(state.arcPos) + direction;
   updateArc();
   startArc();
 }
@@ -1062,9 +1104,10 @@ function startArc() {
   stopArc();
   state.arcTimer = setInterval(() => {
     if (state.route !== 'classes' || state.category !== 'all') return;
-    state.arcIndex = (state.arcIndex + 1) % state.localCourses.length;
+    if (!arcTotal()) return;
+    state.arcPos = Math.round(state.arcPos) + 1;
     updateArc();
-  }, 4600);
+  }, ARC_INTERVAL_MS);
 }
 
 function stopArc(clear = false) {
@@ -1072,7 +1115,20 @@ function stopArc(clear = false) {
     clearInterval(state.arcTimer);
     state.arcTimer = 0;
   }
-  if (clear) state.arcIndex = 0;
+  if (clear) {
+    state.arcIndex = 0;
+    state.arcPos = 0;
+  }
+}
+
+/** 指针在舞台上左右移动时给整个轮播一点视差，松开又回到原位。 */
+function setArcTilt(next) {
+  arcTilt = Math.max(-1, Math.min(1, next));
+  if (arcTiltFrame) return;
+  arcTiltFrame = window.requestAnimationFrame(() => {
+    arcTiltFrame = 0;
+    updateArc();
+  });
 }
 
 function applyCategoryBackdrop(category) {
@@ -1095,7 +1151,7 @@ function renderClassAlbums() {
     renderArc();
     startArc();
     $('classes-title').textContent = '本周精选 7 节课程';
-    $('classes-sub').textContent = '扇形轮播每 4.6 秒自动切换；上下拖拽或点两侧卡片可换一张，点中间的卡片查看详情。';
+    $('classes-sub').textContent = '3D 轮播每 4.6 秒自动切换；左右拖拽、滚轮或方向键都能换一张，点中间的卡片查看详情。';
   } else {
     stopArc();
     const list = $('class-albums');
@@ -4323,6 +4379,18 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && shell.classList.contains('is-rail-open')) closeRail();
+    // 课程大厅里左右方向键翻轮播（输入框里不抢键）
+    if (state.route !== 'classes' || state.category !== 'all') return;
+    if ($('class-arc')?.hidden) return;
+    const tag = (event.target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || event.target?.isContentEditable) return;
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      moveArc(1);
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      moveArc(-1);
+    }
   });
   window.addEventListener('resize', () => {
     syncClassesFoot();
@@ -4369,27 +4437,90 @@ function bindEvents() {
     if (state.route === 'classes' && state.category === 'all') startArc();
   });
 
-  // 扇形轮播：拖拽换卡（鼠标和触屏都走 pointer 事件；上下拖、左右拖都认）
+  // 3D 轮播：拖拽时卡片 1:1 跟手，松手按速度吸附到最近一档
   const arcStage = $('arc-stage');
-  let arcDragFrom = null;
+  let arcDrag = null;
+  let arcDragSample = 0;
+  let arcVel = 0;
+
   arcStage.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
     stopArc();
-    arcDragFrom = { x: event.clientX, y: event.clientY };
+    arcDrag = { x: event.clientX, y: event.clientY, pos: state.arcPos, moved: false, t: performance.now() };
+    arcDragSample = state.arcPos;
+    arcVel = 0;
+    try {
+      arcStage.setPointerCapture?.(event.pointerId);
+    } catch {
+      /* 合成事件没有真实 pointerId，忽略即可 */
+    }
   });
-  arcStage.addEventListener('pointerup', (event) => {
-    if (!arcDragFrom) return;
-    const dx = event.clientX - arcDragFrom.x;
-    const dy = event.clientY - arcDragFrom.y;
-    arcDragFrom = null;
-    const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
-    if (Math.abs(delta) < 40) return;
+
+  arcStage.addEventListener('pointermove', (event) => {
+    if (!arcDrag) {
+      // 没在拖拽时，只更新一点视差
+      const rect = arcStage.getBoundingClientRect();
+      if (rect.width) setArcTilt(((event.clientX - rect.left) / rect.width - 0.5) * 2);
+      return;
+    }
+    const dx = event.clientX - arcDrag.x;
+    const dy = event.clientY - arcDrag.y;
+    if (!arcDrag.moved && Math.abs(dx) > 4 && Math.abs(dx) > Math.abs(dy)) {
+      arcDrag.moved = true;
+      arcStage.classList.add('is-dragging');
+    }
+    if (!arcDrag.moved) return;
+    const metrics = arcMetrics();
+    if (!metrics) return;
+    // 手指往左 = 下一张：位置增加
+    state.arcPos = arcDrag.pos - dx / metrics.spacing;
+    const now = performance.now();
+    const dt = now - arcDrag.t;
+    if (dt > 16) {
+      arcVel = (state.arcPos - arcDragSample) / dt;
+      arcDragSample = state.arcPos;
+      arcDrag.t = now;
+    }
+    updateArc();
+  });
+
+  const endArcDrag = () => {
+    if (!arcDrag) return;
+    const moved = arcDrag.moved;
+    const idle = performance.now() - arcDrag.t;
+    arcDrag = null;
+    arcStage.classList.remove('is-dragging');
+    if (!moved) return;
     arcDragMovedAt = Date.now();
-    // 卡片沿弧线上下排开，往上拖 = 下一张；往左拖也当下一张（与首页轮播一致）
-    moveArc(delta < 0 ? 1 : -1);
-  });
+    // 停手超过 120ms 就不算甩动，避免"轻轻一放飞三张"
+    const glide = idle < 120 ? arcVel * 150 : 0;
+    snapArc(glide);
+  };
+
+  arcStage.addEventListener('pointerup', endArcDrag);
+  arcStage.addEventListener('pointercancel', endArcDrag);
   arcStage.addEventListener('pointerleave', () => {
-    arcDragFrom = null;
+    if (arcDrag) endArcDrag();
+    setArcTilt(0);
   });
+
+  // 滚轮也算翻页：竖向滚轮当成横向（这块区域本来就是横向轮播）
+  let arcWheelAccum = 0;
+  arcStage.addEventListener(
+    'wheel',
+    (event) => {
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (Math.abs(delta) < 4) return;
+      event.preventDefault();
+      stopArc();
+      arcWheelAccum += delta;
+      if (Math.abs(arcWheelAccum) >= 60) {
+        moveArc(arcWheelAccum > 0 ? 1 : -1);
+        arcWheelAccum = 0;
+      }
+    },
+    { passive: false }
+  );
 
   $('detail-start').addEventListener('click', () => {
     if (!state.video) {
