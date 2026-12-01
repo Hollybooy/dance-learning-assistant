@@ -3361,7 +3361,8 @@ function renderHistory() {
       if (!current || stat.ratio > current.ratio) best.set(key, stat);
     };
     state.sessions.forEach((session) => {
-      if (!session.video_id) return;
+      // 演示回放（local-demo-*）只是页面占位，不能算进"练习过几次"
+      if (!session.video_id || session.demo) return;
       // 有多少条回放（不管能不能评分），用于区分"没练过"和"练了但帧数太少"
       replayCount.set(session.video_id, (replayCount.get(session.video_id) || 0) + 1);
       const scored = session.follow?.scored || 0;
