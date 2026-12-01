@@ -104,10 +104,24 @@ export function headPoint(pose) {
 
 /** 计算 object-fit: contain 时媒体在容器内的实际显示区域。 */
 export function fitRect(width, height, mediaWidth, mediaHeight) {
+  return contentRect(width, height, mediaWidth, mediaHeight, 'contain');
+}
+
+/**
+ * 计算媒体在容器内的实际显示区域。
+ *
+ * `object-fit: cover` 会等比放大后裁掉溢出部分，此时画面内容和「容器大小」
+ * 不是一个东西——竖屏素材铺在横屏舞台里，显示范围比 fitRect 算出来的大得多。
+ * 叠加层的骨架/阴影必须按真实的显示矩形来画，否则整个骨架会缩小、偏移
+ * （用横屏素材时 cover 和 contain 恰好相等，所以一直没暴露）。
+ */
+export function contentRect(width, height, mediaWidth, mediaHeight, mode = 'contain') {
   if (!mediaWidth || !mediaHeight || !width || !height) {
     return { x: 0, y: 0, w: width, h: height };
   }
-  const scale = Math.min(width / mediaWidth, height / mediaHeight);
+  const scaleX = width / mediaWidth;
+  const scaleY = height / mediaHeight;
+  const scale = mode === 'cover' ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
   const w = mediaWidth * scale;
   const h = mediaHeight * scale;
   return { x: (width - w) / 2, y: (height - h) / 2, w, h };

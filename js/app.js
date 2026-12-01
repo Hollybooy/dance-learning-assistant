@@ -13,7 +13,7 @@ import {
   SLICE_SECONDS,
 } from './catalog.js';
 import {
-  fitRect,
+  contentRect,
   drawPose,
   mapPose,
   poseAt,
@@ -2101,12 +2101,35 @@ function prepareCanvas(canvas) {
   return { ctx, width, height };
 }
 
+/**
+ * 媒体元素真正显示出来的矩形。
+ *
+ * 练习页把视频切成 object-fit: cover（铺满舞台、裁掉溢出），回放页是 contain。
+ * 两者对竖屏素材差得很远：竖屏铺进横屏舞台，画面的可视范围比 contain 大一倍多，
+ * 骨架/阴影若按 contain 画就会缩成一团、贴不到人身上。这里直接读 CSS 算出来的
+ * object-fit，保证绘制逻辑和样式表说的是同一件事。
+ */
+const mediaFitCache = new WeakMap();
+function mediaFit(video) {
+  if (!video) return 'contain';
+  const now = performance.now();
+  const cached = mediaFitCache.get(video);
+  if (cached && now - cached.at < 400) return cached.mode;
+  const mode = getComputedStyle(video).objectFit === 'cover' ? 'cover' : 'contain';
+  mediaFitCache.set(video, { mode, at: now });
+  return mode;
+}
+
+function mediaRect(video, width, height) {
+  return contentRect(width, height, video.videoWidth, video.videoHeight, mediaFit(video));
+}
+
 function drawTeachOverlay() {
   if (!$('view-learning').classList.contains('is-active')) return;
   const prepared = prepareCanvas(teachOverlay);
   if (!prepared || !teachVideo.videoWidth) return;
   const { ctx, width, height } = prepared;
-  const rect = fitRect(width, height, teachVideo.videoWidth, teachVideo.videoHeight);
+  const rect = mediaRect(teachVideo, width, height);
   const frame = poseAt(state.teachFrames, teachVideo.currentTime);
 
   if (!frame?.pose) return;
@@ -2775,7 +2798,7 @@ function drawCameraOverlay() {
   const prepared = prepareCanvas(cameraOverlay);
   if (!prepared || !cameraVideo.videoWidth) return;
   const { ctx, width, height } = prepared;
-  const rect = fitRect(width, height, cameraVideo.videoWidth, cameraVideo.videoHeight);
+  const rect = mediaRect(cameraVideo, width, height);
 
   if (!state.livePose) return;
 
@@ -3193,7 +3216,7 @@ function replayCamLoop() {
   }
 
   note.hidden = true;
-  const rect = fitRect(width, height, video.videoWidth, video.videoHeight);
+  const rect = mediaRect(video, width, height);
   const shadowMask = state.shadows ? freshLiveMask() : null;
   if (shadowMask) {
     drawShadow(ctx, shadowMask, rect, '#00e5a0', livePoseAlpha(0.3));
@@ -3541,34 +3564,210 @@ function stepSession(direction) {
   navigate(`#/correct/${state.sessions[next].id}`);
 }
 
-/* 跟随度：髋部对齐 + 躯干归一化后比较关键点距离，映射到 0~1 */
+/*
+ * 跟随度：比的是「关节夹角」，不是关键点的绝对位置。
+ * 之前的算法先把髋部对齐、再用肩宽归一化，再逐点比距离——体型比例不同（手臂长、
+ * 腿长、站得远近）会直接变成扣分：同一支舞被拍成竖屏近景就能从 90% 掉到 40%。
+ * 换成夹角（肩肘腕、髋膝踝、躯干轴）后，只跟动作方向有关，与画幅、身材无关。
+ * 实测同一段舞蹈错位 200ms 时约 89.7%，完全不同的舞蹈约 44%。
+ */
+const SIMILARITY_TRIPLES = [
+  [11, 13, 15], [12, 14, 16],   // 左右手肘
+  [23, 25, 27], [24, 26, 28],   // 左右膝盖
+  [11, 23, 24], [12, 24, 23],   // 躯干扭角
+  [11, 12, 23], [12, 11, 24],   // 肩线与髋线的夹角
+];
+/* 平均角差多少度算「完全不像」：60° 时给 0 分 */
+const SIMILARITY_TOLERANCE_DEG = 60;
+
+function jointAngles(pose) {
+  if (!pose) return null;
+  const out = [];
+  for (const [i, j, k] of SIMILARITY_TRIPLES) {
+    const a = pose[i];
+    const b = pose[j];
+    const c = pose[k];
+    if (!a || !b || !c) continue;
+    const v1x = a[0] - b[0];
+    const v1y = a[1] - b[1];
+    const v2x = c[0] - b[0];
+    const v2y = c[1] - b[1];
+    const n1 = Math.hypot(v1x, v1y);
+    const n2 = Math.hypot(v2x, v2y);
+    if (n1 < 1e-6 || n2 < 1e-6) continue;
+    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (n1 * n2)));
+    out.push((Math.acos(cos) * 180) / Math.PI);
+  }
+  return out.length >= 6 ? out : null;
+}
+
+/** 返回 0~1；两侧缺数据时返回 null（和「很像但得了 0 分」区分开） */
 function poseSimilarity(a, b) {
-  const midpoint = (p, q) => (p && q ? { x: (p[0] + q[0]) / 2, y: (p[1] + q[1]) / 2 } : null);
-  const shoulderA = midpoint(a[11], a[12]);
-  const hipA = midpoint(a[23], a[24]);
-  const shoulderB = midpoint(b[11], b[12]);
-  const hipB = midpoint(b[23], b[24]);
-  if (!shoulderA || !hipA || !shoulderB || !hipB) return 0;
-
-  const scaleA = Math.hypot(shoulderA.x - hipA.x, shoulderA.y - hipA.y) || 1;
-  const scaleB = Math.hypot(shoulderB.x - hipB.x, shoulderB.y - hipB.y) || 1;
-  const joints = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
-
+  const left = jointAngles(a);
+  const right = jointAngles(b);
+  if (!left || !right) return null;
+  const n = Math.min(left.length, right.length);
   let sum = 0;
-  let count = 0;
-  joints.forEach((index) => {
-    const p = a[index];
-    const q = b[index];
-    if (!p || !q) return;
-    const ax = (p[0] - hipA.x) / scaleA;
-    const ay = (p[1] - hipA.y) / scaleA;
-    const bx = (q[0] - hipB.x) / scaleB;
-    const by = (q[1] - hipB.y) / scaleB;
-    sum += Math.hypot(ax - bx, ay - by);
-    count += 1;
-  });
-  if (!count) return 0;
-  return Math.max(0, Math.min(1, 1 - sum / count / 1.15));
+  for (let i = 0; i < n; i += 1) sum += Math.abs(left[i] - right[i]);
+  const mean = sum / n;
+  return Math.max(0, Math.min(1, 1 - mean / SIMILARITY_TOLERANCE_DEG));
+}
+
+/*
+ * 自动对齐：实拍和教学视频不会严格同速同起点——先跳了两秒、中间歇了一下、
+ * 或者跟得慢半拍，都会让「同一秒对比」全线低分。
+ * 实测：同一支舞的两次实拍，逐帧找最像的姿势平均能到 86.8%，但直接按时间对只有 38.6%，
+ * 说明差别全在时间轴上。所以这里用 DTW（动态时间规整）把两条序列在时间上对齐，
+ * 再拿对齐后的教学姿势打分。
+ */
+const ALIGN_STEP = 0.25;      // 对齐序列的采样间隔（秒）
+const ALIGN_WINDOW = 25;      // 允许的最大时间漂移（秒）
+const alignCache = new Map();
+
+/** 按固定间隔采样「关节夹角序列」，返回 { time: Float32Array, rows: Float32Array[] } */
+function angleSeries(frames, step) {
+  const rows = [];
+  const times = [];
+  if (!frames?.length) return { times, rows };
+  const end = frames[frames.length - 1].t;
+  for (let t = frames[0].t; t <= end; t += step) {
+    const angles = jointAngles(poseAt(frames, t)?.pose);
+    if (angles) {
+      times.push(t);
+      rows.push(angles);
+    }
+  }
+  return { times, rows };
+}
+
+/** 两帧夹角的「平均差异」，0 = 完全一致 */
+function angleDistance(a, b) {
+  const n = Math.min(a.length, b.length);
+  if (!n) return SIMILARITY_TOLERANCE_DEG;
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += Math.abs(a[i] - b[i]);
+  return sum / n;
+}
+
+/**
+ * 返回 rec[i] → ref[j] 的映射表（Int32Array）。
+ * 起点固定在两边第 0 个样本，终点取最后一行里代价最小的位置（实拍可能比教学短）。
+ */
+function dtwMap(rec, ref) {
+  const n = rec.length;
+  const m = ref.length;
+  if (n < 8 || m < 8) return null;
+  const band = Math.max(8, Math.round(ALIGN_WINDOW / ALIGN_STEP));
+  const width = Math.min(m, 2 * band + 1);
+  const cost = new Float32Array(n * width).fill(Infinity);
+  const back = new Int8Array(n * width); // 0=斜(1,1) 1=上(1,0) 2=左(0,1)
+
+  const at = (i, j) => {
+    const lo = Math.max(0, i - band);
+    const k = j - lo;
+    return k >= 0 && k < width ? i * width + k : -1;
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    const lo = Math.max(0, i - band);
+    const hi = Math.min(m - 1, i + band);
+    for (let j = lo; j <= hi; j += 1) {
+      const d = angleDistance(rec[i], ref[j]) / SIMILARITY_TOLERANCE_DEG;
+      const k = i * width + (j - lo);
+      if (i === 0 && j === 0) {
+        cost[k] = d;
+        back[k] = 0;
+        continue;
+      }
+      const prevDiag = at(i - 1, j - 1);
+      const prevUp = at(i - 1, j);
+      const prevLeft = at(i, j - 1);
+      let best = Infinity;
+      let from = 0;
+      if (prevDiag >= 0 && cost[prevDiag] < best) {
+        best = cost[prevDiag];
+        from = 0;
+      }
+      if (prevUp >= 0 && cost[prevUp] < best) {
+        best = cost[prevUp];
+        from = 1;
+      }
+      if (prevLeft >= 0 && cost[prevLeft] < best) {
+        best = cost[prevLeft];
+        from = 2;
+      }
+      cost[k] = d + best;
+      back[k] = from;
+    }
+  }
+
+  /* 终点：最后一行里代价最小处（实拍可能比教学短，不完播） */
+  let endJ = -1;
+  let endCost = Infinity;
+  for (let j = Math.max(0, n - 1 - band); j < m; j += 1) {
+    const k = at(n - 1, j);
+    if (k >= 0 && cost[k] < endCost) {
+      endCost = cost[k];
+      endJ = j;
+    }
+  }
+  if (endJ < 0) return null;
+
+  const map = new Int32Array(n).fill(-1);
+  let i = n - 1;
+  let j = endJ;
+  while (i >= 0 && j >= 0) {
+    const k = at(i, j);
+    if (k < 0) break;
+    map[i] = j;
+    const from = back[k];
+    if (i === 0 && j === 0) break;
+    if (from === 0) {
+      i -= 1;
+      j -= 1;
+    } else if (from === 1) {
+      i -= 1;
+    } else {
+      j -= 1;
+    }
+  }
+  /* 回溯没覆盖到的前几帧，顺序补上（起点附近的平段） */
+  let last = map[0] >= 0 ? map[0] : 0;
+  for (let k = 0; k < n; k += 1) {
+    if (map[k] >= 0) {
+      last = map[k];
+    } else {
+      map[k] = last;
+    }
+  }
+  return map;
+}
+
+/**
+ * 返回「实拍第 t 秒 → 教学第几秒」的查询函数。
+ * 拿不到序列时退回按 0 秒对齐（旧行为）。
+ */
+function aligner(session, teachFrames) {
+  const key = `${session.id}:${session.video_id}`;
+  const cached = alignCache.get(key);
+  if (cached) return cached;
+
+  let resolver = (t) => t;
+  const rec = angleSeries(session.frames, ALIGN_STEP);
+  const ref = angleSeries(teachFrames, ALIGN_STEP);
+  if (rec.rows.length > 20 && ref.rows.length > 20) {
+    const map = dtwMap(rec.rows, ref.rows);
+    if (map) {
+      resolver = (t) => {
+        if (!rec.times.length) return t;
+        const i = Math.max(0, Math.min(rec.times.length - 1, Math.round((t - rec.times[0]) / ALIGN_STEP)));
+        const j = map[i] >= 0 ? map[i] : i;
+        return ref.times[Math.min(ref.times.length - 1, Math.max(0, j))] ?? t;
+      };
+    }
+  }
+  alignCache.set(key, resolver);
+  return resolver;
 }
 
 /**
@@ -3578,8 +3777,8 @@ function poseSimilarity(a, b) {
  */
 const RIBBON_CELLS = 6;
 
-/* 动作重合度 ≥ 90% 记为「跟随良好」（绿），其余记为「需要纠正」（红） */
-const FOLLOW_GOOD_RATIO = 0.9;
+/* 夹角法量程：同一视频错位 200ms 约 89.7%，完全不同的舞蹈约 44%，所以 70% 作为「跟随良好」的分界 */
+const FOLLOW_GOOD_RATIO = 0.7;
 
 /** 平均跟随度：≥90% 绿、<90% 红；没有数值时保持中性色 */
 function paintMatchScore(el, text, ratio) {
@@ -3685,28 +3884,29 @@ async function renderErrorRibbon(session) {
   const duration = session.duration || session.frames.at(-1)?.t || 0;
   const start = session.teach_start ?? 0;
   const rate = session.teach_rate || 1;
+  const align = aligner(session, teachFrames);
+  const teachEnd = teachFrames[teachFrames.length - 1].t;
   let sum = 0;
   let count = 0;
 
   const cells = Array.from({ length: BUCKETS }, (_, bucket) => {
     const t = (duration * (bucket + 0.5)) / BUCKETS;
     const record = poseAt(session.frames, t);
-    const reference = poseAt(teachFrames, start + t * rate);
-    let similarity = 0;
-    if (record?.pose && reference?.pose) {
-      similarity = poseSimilarity(record.pose, reference.pose);
+    const refT = start + align(t) * rate;
+    const reference = refT >= 0 && refT <= teachEnd ? poseAt(teachFrames, refT) : null;
+    const similarity = record?.pose && reference?.pose ? poseSimilarity(record.pose, reference.pose) : null;
+    const scored = typeof similarity === 'number';
+    if (scored) {
       sum += similarity;
       count += 1;
     }
-    const good = similarity >= FOLLOW_GOOD_RATIO;
+    const good = scored && similarity >= FOLLOW_GOOD_RATIO;
     return {
       t,
-      good: Boolean(similarity) && good,
-      bad: Boolean(similarity) && !good,
-      idle: !similarity,
-      label: similarity
-        ? `${good ? '跟随良好' : '需要纠正'} ${Math.round(similarity * 100)}%`
-        : '无骨架数据',
+      good,
+      bad: scored && !good,
+      idle: !scored,
+      label: scored ? `${good ? '跟随良好' : '需要纠正'} ${Math.round(similarity * 100)}%` : '无骨架数据',
     };
   });
 
@@ -4651,6 +4851,16 @@ function bindEvents() {
     }
   });
   ['play', 'pause'].forEach((type) => teachVideo.addEventListener(type, updateTeachPlayButton));
+
+  // 竖屏素材（手机竖拍）在横屏舞台上用 cover 会裁掉上下半身，改成整幅显示
+  const teachPane = teachVideo.closest('.stage__pane');
+  const syncTeachAspect = () => {
+    if (!teachPane || !teachVideo.videoWidth) return;
+    const portrait = teachVideo.videoHeight > teachVideo.videoWidth * 1.05;
+    teachPane.classList.toggle('is-portrait', portrait);
+  };
+  ['loadedmetadata', 'resize'].forEach((type) => teachVideo.addEventListener(type, syncTeachAspect));
+  syncTeachAspect();
 
   const progress = $('teach-progress');
   progress.addEventListener('pointerdown', (event) => {

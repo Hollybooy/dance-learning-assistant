@@ -3235,6 +3235,8 @@ body.is-home .home-dock { display: block; }
 .teach-video,
 .stage__pane--teach .teach-video { object-fit: cover; object-position: 50% 50%; }
 .cam-video { object-fit: cover; object-position: 50% 50%; }
+/* 竖屏素材铺满横屏舞台会裁掉上下（脚、有时连手都出画），这类素材改成完整显示 */
+.stage__pane--teach.is-portrait .teach-video { object-fit: contain; }
 .stage__dock {
   bottom: 68px;
   width: min(1120px, calc(100% - 40px));
