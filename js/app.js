@@ -23,6 +23,7 @@ import {
   drawShadow,
   mapShadowRect,
   parseMaskBin,
+  isTeleport,
 } from './pose.js';
 import { LivePoseStream } from './live.js';
 import { ReplayPlayer } from './replay.js';
@@ -1930,6 +1931,13 @@ const live = new LivePoseStream({
     perf.encodeMs = encodeMs || 0;
     perf.frameAgeMs = frameAgeMs || 0;
     perf.cameraMs = cameraMs || 0;
+    // 关系：最新一帧骨架先过后端锁定，到这里再过一道前端瞬移拦截。
+    const accepted = guardLivePose(pose ?? null, Boolean(stale) && Boolean(pose));
+    if (pose && accepted === null) {
+      // 判为漂移帧：保留上一帧画面，掩码也一起留着（新掩码对应对不上的那个人）
+      state.livePoseAt = performance.now();
+      return;
+    }
     state.livePoseRaw = pose;
     state.livePoseAt = performance.now();
     state.liveMask = mask ?? null;
@@ -2845,6 +2853,29 @@ function smoothLivePose() {
   }
   const stale = performance.now() - state.livePoseAt > 700;
   state.livePose = stale || !state.livePose ? raw : smoothPose(state.livePose, raw, 0.92);
+}
+
+/**
+ * 服务端漏过来的漂移帧，前端再挡一道：新骨架相对当前画面整块瞬移（>0.55 个躯干）
+ * 就先不画，等下一帧确认——连续两帧都落在同一个新位置，说明人真的换位置了，立刻认账。
+ * 拦下的那一帧保持上一帧画面，观感是"卡一下"而不是"抽到天花板再弹回来"。
+ */
+function guardLivePose(pose, stale) {
+  if (!pose) return pose;
+  const reference = state.livePose;
+  if (!reference || stale) return pose; // 还没画面 / 服务端补帧：不做判断
+  if (!isTeleport(pose, reference)) {
+    state.livePendingPose = null;
+    return pose;
+  }
+  const pending = state.livePendingPose;
+  if (pending && !isTeleport(pose, pending)) {
+    state.livePendingPose = null;
+    return pose; // 两帧都指向新位置：人在动，放行
+  }
+  state.livePendingPose = pose;
+  perf.teleportHold = (perf.teleportHold || 0) + 1;
+  return null;
 }
 
 /* 丢帧补齐的淡出：后端拿不到人时会沿用上一帧骨架（hold_ms），这里按「已经撑了多久」

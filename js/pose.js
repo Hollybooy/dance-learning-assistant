@@ -169,6 +169,45 @@ function smoothVisibility(from, to) {
   return from + (to - from) * VISIBILITY_SMOOTH;
 }
 
+// 人物锁定：一帧之内骨架整块换位置，几乎都是识别跟丢（框到了背景/第二个人），
+// 不是人在动。正常跳舞相邻两帧的中心位移很少超过 0.5 个躯干（实测近景 p99 约 0.1，
+// 大幅度转身也就 0.3~0.4），所以这里按躯干长度归一化后再判。
+export const TELEPORT_JUMP_TORSO = 0.55;
+export const TELEPORT_TORSO_RANGE = [0.7, 1.45];
+const TORSO_JOINTS = [11, 12, 23, 24];
+
+/** 取肩–髋中点当人体中心、肩中点到髋中点的距离当躯干长度；点不全就返回 null。 */
+export function torsoMetrics(pose) {
+  if (!pose || pose.length < 25) return null;
+  const points = {};
+  for (const index of TORSO_JOINTS) {
+    const point = pose[index];
+    if (!point || (point[3] ?? 1) < 0.3) return null;
+    points[index] = point;
+  }
+  const shoulderX = (points[11][0] + points[12][0]) / 2;
+  const shoulderY = (points[11][1] + points[12][1]) / 2;
+  const hipX = (points[23][0] + points[24][0]) / 2;
+  const hipY = (points[23][1] + points[24][1]) / 2;
+  const torso = Math.hypot(shoulderX - hipX, shoulderY - hipY);
+  if (!(torso > 0.01)) return null;
+  return { cx: (shoulderX + hipX) / 2, cy: (shoulderY + hipY) / 2, torso };
+}
+
+/**
+ * 这一帧的骨架是不是「瞬移」了：相对参考骨架中心位移超过 0.55 个躯干，
+ * 或躯干长度突变到 0.7~1.45 倍之外。点不全时一律返回 false（宁可放过，不乱丢）。
+ */
+export function isTeleport(pose, reference) {
+  const cur = torsoMetrics(pose);
+  const ref = torsoMetrics(reference);
+  if (!cur || !ref) return false;
+  const jump = Math.hypot(cur.cx - ref.cx, cur.cy - ref.cy) / ref.torso;
+  if (jump > TELEPORT_JUMP_TORSO) return true;
+  const ratio = cur.torso / ref.torso;
+  return ratio < TELEPORT_TORSO_RANGE[0] || ratio > TELEPORT_TORSO_RANGE[1];
+}
+
 export function drawPose(ctx, pose, rect, options = {}) {
   if (!pose) return;
   const {

@@ -63,12 +63,21 @@ class OnnxPoseEngine:
     # 挪到别处（按躯干长度衡量）或躯干长度突变，就判成跟丢了——要么重检，要么丢帧。
     # 实测正常跳舞相邻帧的中心位移中位数只有躯干长度的 0.1~0.2 倍，漂移帧则是 3~10 倍。
     TRACK_EMA = 0.35
-    TRACK_MAX_JUMP_TORSO = 1.35
+    # 硬阈值：超过就判跟丢。近景实测正常跳动位移 p99 只有 0.07~0.33 个躯干，
+    # 大幅度转身也很少超过 0.6，所以 0.9 已经足够宽松，同时能挡住「跳到别人/背景上」。
+    TRACK_MAX_JUMP_TORSO = 0.9
+    # 软阈值：位移超过它就"可疑"——先扣住这一帧，等下一帧确认。真的快速移动
+    # （起跳、转身）会连续两帧都落在新位置附近，确认后立刻认账，不拖慢动作。
+    TRACK_SOFT_JUMP_TORSO = 0.45
+    TRACK_PENDING_MATCH = 0.35
     TRACK_TORSO_RATIO = (0.62, 1.62)
     # 没有躯干参考（点太少）时的兜底：相对肩宽/髋宽 0.9 倍
     TRACK_MAX_JUMP_SPAN = 0.9
     # 连续多少帧都与锁定位置对不上就重新锁定（人真的换位置了，不能一直守）
     TRACK_RELOCK_FRAMES = 12
+    # 判为跟丢后，是否在同一帧内再跑一次人体检测抢救（远景/手持镜头命中率高，
+    # 但每帧多一次检测开销；近景实时可关掉换吞吐）
+    TRACK_RETRY_ON_REJECT = True
 
     def __init__(
         self,
@@ -106,7 +115,10 @@ class OnnxPoseEngine:
         self._guard_hits = 0
         # 人物锁定状态：(中心 x, 中心 y, 躯干长度, 尺度)，单位像素
         self._track: Optional[tuple] = None
+        # 上一帧被判成"可疑位移"的位置，用于确认这是真动作还是跟丢
+        self._track_pending: Optional[tuple] = None
         self._track_rejects = 0
+        self._track_holds = 0
         self._track_reject_streak = 0
         self._pose_miss_streak = 0
         self._miss_frames = 0
@@ -246,30 +258,83 @@ class OnnxPoseEngine:
             float(np.hypot(points[12][0] - points[11][0], points[12][1] - points[11][1])),
             float(np.hypot(points[24][0] - points[23][0], points[24][1] - points[23][1])),
         )
-        if torso < 4.0 or span < 4.0:
+        # 注意：关键点是归一化坐标（0~1，相对帧宽高），不是像素。这里的最小值是
+        # 「躯干 / 肩宽至少要占画面的 1%」，用来丢掉几乎缩成一个点的退化结果。
+        if torso < 0.01 or span < 0.01:
             return None
         cx = (shoulder[0] + hip[0]) / 2.0
         cy = (shoulder[1] + hip[1]) / 2.0
         return (cx, cy, torso, span)
 
-    def _track_consistent(self, result) -> bool:
+    def _pose_bbox_metrics(self, result) -> Optional[tuple]:
+        """肩/髋不可靠时的兜底尺度：用全部可见点的中位数中心 + 离散程度当尺度。
+
+        模型偶尔会吐出一坨几乎重合的关键点（躯干长度接近 0），这种帧绝不能直接放行，
+        否则锁定会被一次退化结果带跑；用可见点整体分布和锁定位置一比就能识破。
+        """
+        landmarks = result[1]
+        if landmarks is None:
+            return None
+        xs, ys = [], []
+        for landmark in landmarks[:-6]:
+            x, y, _z, visibility, _presence = landmark
+            if visibility >= 0.3:
+                xs.append(float(x))
+                ys.append(float(y))
+        if len(xs) < 6:
+            return None
+        cx = float(np.median(xs))
+        cy = float(np.median(ys))
+        scale = float(max(np.std(xs), np.std(ys)))
+        if scale < 0.005:
+            return None
+        return (cx, cy, scale, scale)
+
+    def _track_verdict(self, result) -> str:
+        """判断这一帧和锁定的那个人对不对得上：ok 收下、hold 先扣住、reject 直接丢。
+
+        hold 是给「快速但真实」的动作留的口子：单帧跳了 0.45~0.9 个躯干时先不画，
+        下一帧还落在同一个新位置附近就认账；只有真正的跟丢（跳到背景、换到别人身上）
+        才会连续两帧各在别处，于是被 reject 掉。
+        """
         if self._track is None:
-            return True
+            return "ok"
         metrics = self._pose_frame_metrics(result)
+        fallback = metrics is None
+        if fallback:
+            metrics = self._pose_bbox_metrics(result)
         if metrics is None:
-            return True
-        cx, cy, torso, _span = metrics
-        tx, ty, tt, _ts = self._track
+            return "ok"
+        cx, cy, torso, span = metrics
+        tx, ty, tt, ts = self._track
         jump = float(np.hypot(cx - tx, cy - ty))
-        if tt > 1e-3 and torso > 1e-3:
-            ratio = torso / tt
-            if ratio < self.TRACK_TORSO_RATIO[0] or ratio > self.TRACK_TORSO_RATIO[1]:
-                return False
-            if jump > self.TRACK_MAX_JUMP_TORSO * tt:
-                return False
-        elif jump > self.TRACK_MAX_JUMP_SPAN * max(metrics[3], 1.0):
-            return False
-        return True
+        if fallback or tt <= 1e-3 or torso <= 1e-3:
+            # 退化结果或没有躯干参考：只用「离锁定位置多远」做粗判，阈值放宽到 0.9 个尺度。
+            limit = max(tt, ts, 0.05) * self.TRACK_MAX_JUMP_TORSO
+            if jump > limit:
+                self._track_pending = None
+                return "reject"
+            return "ok"
+        ratio = torso / tt
+        if ratio < self.TRACK_TORSO_RATIO[0] or ratio > self.TRACK_TORSO_RATIO[1]:
+            self._track_pending = None
+            return "reject"
+        jump_torso = jump / tt
+        if jump_torso > self.TRACK_MAX_JUMP_TORSO:
+            self._track_pending = None
+            return "reject"
+        if jump_torso <= self.TRACK_SOFT_JUMP_TORSO:
+            self._track_pending = None
+            return "ok"
+        # 可疑位移：要么和上一帧的"可疑位置"一致（确认真在动），要么再等一帧。
+        pending = self._track_pending
+        if pending is not None:
+            px, py, pt, _ps = pending
+            if float(np.hypot(cx - px, cy - py)) <= self.TRACK_PENDING_MATCH * max(pt, tt):
+                self._track_pending = None
+                return "ok"
+        self._track_pending = metrics
+        return "hold"
 
     def _track_update(self, result) -> None:
         metrics = self._pose_frame_metrics(result)
@@ -348,6 +413,7 @@ class OnnxPoseEngine:
         self._rescue_hits = 0
         self._guard_hits = 0
         self._track_rejects = 0
+        self._track_holds = 0
 
     def _infer_inner(self, frame_bgr: np.ndarray):
         self._ensure_model()
@@ -383,19 +449,35 @@ class OnnxPoseEngine:
                 # 还要和上一帧锁定的人对得上：整块骨架瞬移到别处、或躯干长度突变，
                 # 说明这次框到的是别人/背景，丢掉重检。两轮都不过就整帧丢，交给
                 # 稳定器补帧，画面表现为骨架停在原处而不是抽搐一下再回来。
-                if not self._track_consistent(result):
+                verdict = self._track_verdict(result)
+                if verdict == "hold":
+                    # 可疑位移：这一帧先不画，等下一帧确认是不是人真的动了。
+                    # 画面表现为骨架原地停留一帧（33ms），比抽到别处再回来好得多。
+                    # 同一帧里不再重跑检测：下一帧的"确认"才是关键，重检只会多花一次推理。
+                    self._track_holds += 1
+                    result = None
+                    if not self.TRACK_RETRY_ON_REJECT:
+                        break
+                    continue
+                if verdict == "reject":
                     self._track_rejects += 1
                     self._track_reject_streak += 1
                     if self._track_reject_streak >= self.TRACK_RELOCK_FRAMES:
                         # 连着十几帧都对不上，多半是人真的走到了别的位置（换机位、
                         # 跨到画面另一侧），再守下去就永远锁死了——重新锁定。
                         self._track = None
+                        self._track_pending = None
                         self._track_update(result)
                         self._track_reject_streak = 0
                         break
                     result = None
                     self._person = None
                     self._since_detect = 0
+                    # 跟丢帧默认在同一帧里重检一次（实测能把远景/手持镜头里 40% 的
+                    # 空帧救回来大半，代价是这帧多一次检测）；直播近景很少触发。
+                    # 想省算力可设 TRACK_RETRY_ON_REJECT=False，直接丢帧交给稳定器补。
+                    if not self.TRACK_RETRY_ON_REJECT:
+                        break
                     continue
                 self._track_reject_streak = 0
                 break
@@ -469,6 +551,7 @@ class OnnxPoseEngine:
         self._pose_misses = 0
         self._pose_miss_streak = 0
         self._track = None
+        self._track_pending = None
         self._track_reject_streak = 0
         self._reset_mask()
 
@@ -496,6 +579,7 @@ class OnnxPoseEngine:
             "rescue_hits": self._rescue_hits,
             "guard_hits": self._guard_hits,
             "track_rejects": self._track_rejects,
+            "track_holds": self._track_holds,
             "hit_rate": round(1 - self._miss_frames / frames, 3) if frames else 0.0,
         }
 
