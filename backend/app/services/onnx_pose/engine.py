@@ -59,6 +59,16 @@ class OnnxPoseEngine:
     # 不可信（表现为骨架飘到天花板/空气里），强制重检一次；仍不可信就当丢帧处理。
     GUARD_MIN_JOINTS = 6
     GUARD_OUTSIDE_RATIO = 0.35
+    # 人物锁定：记住上一帧被接受的「躯干中心 + 躯干长度」，这一帧的骨架如果突然整体
+    # 挪到别处（按躯干长度衡量）或躯干长度突变，就判成跟丢了——要么重检，要么丢帧。
+    # 实测正常跳舞相邻帧的中心位移中位数只有躯干长度的 0.1~0.2 倍，漂移帧则是 3~10 倍。
+    TRACK_EMA = 0.35
+    TRACK_MAX_JUMP_TORSO = 1.35
+    TRACK_TORSO_RATIO = (0.62, 1.62)
+    # 没有躯干参考（点太少）时的兜底：相对肩宽/髋宽 0.9 倍
+    TRACK_MAX_JUMP_SPAN = 0.9
+    # 连续多少帧都与锁定位置对不上就重新锁定（人真的换位置了，不能一直守）
+    TRACK_RELOCK_FRAMES = 12
 
     def __init__(
         self,
@@ -94,6 +104,10 @@ class OnnxPoseEngine:
         self._detect_misses = 0
         self._rescue_hits = 0
         self._guard_hits = 0
+        # 人物锁定状态：(中心 x, 中心 y, 躯干长度, 尺度)，单位像素
+        self._track: Optional[tuple] = None
+        self._track_rejects = 0
+        self._track_reject_streak = 0
         self._pose_miss_streak = 0
         self._miss_frames = 0
         self._lock = threading.Lock()
@@ -187,9 +201,85 @@ class OnnxPoseEngine:
             self._person = None
             return None
         self._person_hold = 0
-        # 实时跟练只保留画面中最可信的一个人
-        self._person = persons[int(np.argmax(persons[:, 12]))]
+        # 有人物锁定状态时优先选离上一帧位置最近、分数又不差的候选。镜头里有大片
+        # 灯带/背景时检测器会冒出第二个人形框，纯按分数挑会把人框挑到墙上去。
+        best = persons[int(np.argmax(persons[:, 12]))]
+        if self._track is not None and len(persons) > 1:
+            scores = persons[:, 12].astype(np.float32)
+            top = float(scores.max())
+            near = persons[scores >= top * 0.6]
+            if len(near) > 0:
+                cx = (near[:, 0] + near[:, 2]) / 2.0
+                cy = (near[:, 1] + near[:, 3]) / 2.0
+                dist = np.hypot(cx - self._track[0], cy - self._track[1])
+                index = int(np.argmin(dist))
+                # 最近的那个也离得太远（人真的换了位置）就还是按分数来
+                limit = (
+                    self._track[2] * self.TRACK_MAX_JUMP_TORSO
+                    if self._track[2] > 1e-3
+                    else self._track[3] * self.TRACK_MAX_JUMP_SPAN
+                )
+                if dist[index] <= limit:
+                    best = near[index]
+        self._person = best
         return self._person
+
+    def _pose_frame_metrics(self, result) -> Optional[tuple]:
+        """把一次推理结果折算成 (中心 x, 中心 y, 躯干长度, 尺度)，单位都是像素。
+
+        用肩–髋中点当中心、肩中点到髋中点的距离当躯干长度：比整帧包围盒稳，
+        摆臂抬腿不会把中心带跑（包围盒正是之前 ROI 跑偏的原因之一）。
+        """
+        landmarks = result[1]
+        if landmarks is None:
+            return None
+        points = {}
+        for index in (11, 12, 23, 24):
+            x, y, _z, visibility, _presence = landmarks[index]
+            if visibility < 0.3:
+                return None
+            points[index] = (float(x), float(y))
+        shoulder = ((points[11][0] + points[12][0]) / 2.0, (points[11][1] + points[12][1]) / 2.0)
+        hip = ((points[23][0] + points[24][0]) / 2.0, (points[23][1] + points[24][1]) / 2.0)
+        torso = float(np.hypot(shoulder[0] - hip[0], shoulder[1] - hip[1]))
+        span = max(
+            float(np.hypot(points[12][0] - points[11][0], points[12][1] - points[11][1])),
+            float(np.hypot(points[24][0] - points[23][0], points[24][1] - points[23][1])),
+        )
+        if torso < 4.0 or span < 4.0:
+            return None
+        cx = (shoulder[0] + hip[0]) / 2.0
+        cy = (shoulder[1] + hip[1]) / 2.0
+        return (cx, cy, torso, span)
+
+    def _track_consistent(self, result) -> bool:
+        if self._track is None:
+            return True
+        metrics = self._pose_frame_metrics(result)
+        if metrics is None:
+            return True
+        cx, cy, torso, _span = metrics
+        tx, ty, tt, _ts = self._track
+        jump = float(np.hypot(cx - tx, cy - ty))
+        if tt > 1e-3 and torso > 1e-3:
+            ratio = torso / tt
+            if ratio < self.TRACK_TORSO_RATIO[0] or ratio > self.TRACK_TORSO_RATIO[1]:
+                return False
+            if jump > self.TRACK_MAX_JUMP_TORSO * tt:
+                return False
+        elif jump > self.TRACK_MAX_JUMP_SPAN * max(metrics[3], 1.0):
+            return False
+        return True
+
+    def _track_update(self, result) -> None:
+        metrics = self._pose_frame_metrics(result)
+        if metrics is None:
+            return
+        if self._track is None:
+            self._track = metrics
+            return
+        alpha = self.TRACK_EMA
+        self._track = tuple(old + (new - old) * alpha for old, new in zip(self._track, metrics))
 
     def _pose_looks_right(self, result) -> bool:
         """关键点是否落在本次推理给出的人体掩码里。
@@ -257,6 +347,7 @@ class OnnxPoseEngine:
         self._pose_misses = 0
         self._rescue_hits = 0
         self._guard_hits = 0
+        self._track_rejects = 0
 
     def _infer_inner(self, frame_bgr: np.ndarray):
         self._ensure_model()
@@ -289,6 +380,24 @@ class OnnxPoseEngine:
                     self._person = None
                     self._since_detect = 0
                     continue
+                # 还要和上一帧锁定的人对得上：整块骨架瞬移到别处、或躯干长度突变，
+                # 说明这次框到的是别人/背景，丢掉重检。两轮都不过就整帧丢，交给
+                # 稳定器补帧，画面表现为骨架停在原处而不是抽搐一下再回来。
+                if not self._track_consistent(result):
+                    self._track_rejects += 1
+                    self._track_reject_streak += 1
+                    if self._track_reject_streak >= self.TRACK_RELOCK_FRAMES:
+                        # 连着十几帧都对不上，多半是人真的走到了别的位置（换机位、
+                        # 跨到画面另一侧），再守下去就永远锁死了——重新锁定。
+                        self._track = None
+                        self._track_update(result)
+                        self._track_reject_streak = 0
+                        break
+                    result = None
+                    self._person = None
+                    self._since_detect = 0
+                    continue
+                self._track_reject_streak = 0
                 break
             self._person = None
             self._since_detect = 0
@@ -316,6 +425,9 @@ class OnnxPoseEngine:
             for x, y, z, visibility, _presence in landmarks[:-6]
         ]
         self._last_pose = pose
+        # 只有通过双重守门（掩码命中 + 与上一帧锁定位置一致）的结果才更新锁定状态，
+        # 否则一次漂移就会把「参考位置」带跑，后面整段都跟着错。
+        self._track_update(result)
         # 注意：不要用骨架包围盒反推下一帧 ROI。半身入镜/快速摆臂时
         # 可见点包围盒会把 ROI 带偏，实测近一半帧姿态置信度不足直接丢人，
         # 骨架表现为一顿一顿。中间帧沿用检测器给出的 ROI，失败时上面会立即重检。
@@ -356,6 +468,8 @@ class OnnxPoseEngine:
         self._person_hold = 0
         self._pose_misses = 0
         self._pose_miss_streak = 0
+        self._track = None
+        self._track_reject_streak = 0
         self._reset_mask()
 
     def info(self) -> dict:
@@ -381,6 +495,7 @@ class OnnxPoseEngine:
             "pose_misses": self._pose_misses,
             "rescue_hits": self._rescue_hits,
             "guard_hits": self._guard_hits,
+            "track_rejects": self._track_rejects,
             "hit_rate": round(1 - self._miss_frames / frames, 3) if frames else 0.0,
         }
 

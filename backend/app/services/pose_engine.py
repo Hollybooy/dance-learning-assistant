@@ -287,6 +287,12 @@ class PoseStabilizer:
     CORE_JOINTS = (0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
     # 手部点：手腕 + 6 个手指关节（高频抖动源，单独加强平滑）
     HAND_JOINTS = frozenset((15, 16, 17, 18, 19, 20, 21, 22))
+    # 判定「整块骨架瞬移」的位移下限（归一化坐标、中位关节位移）与确认帧数
+    SUSPECT_JUMP_FLOOR = 0.34
+    SUSPECT_MATCH = 0.3
+    SUSPECT_CONFIRM = 3
+    # 连续挂起上限：再稳也不能把人冻住，超过这么多帧就认账重新锁定
+    SUSPECT_MAX_BLOCK = 9
 
     # 三档平滑强度（DANCEMATE_POSE_SMOOTH）：
     #   light（默认）：不整帧冻结，改用 max_step 速度限幅（每帧最多走 0.16 归一化单位），
@@ -319,6 +325,12 @@ class PoseStabilizer:
         self._prev: Optional[List[List[float]]] = None
         self._hold_until = 0.0
         self._drift_streak = 0
+        # 整块骨架瞬移（识别跟丢到别的人/背景）的确认机制：先挂起，连续
+        # SUSPECT_CONFIRM 帧都指向同一个新位置才承认人真的换位置了
+        self._suspect: Optional[List[List[float]]] = None
+        self._suspect_n = 0
+        self._suspect_block = 0
+        self.rejected = 0
         # 当前骨架是「补帧」时，记下首次丢人的时刻，供前端做淡出
         self._lost_at = 0.0
         self._stale_ms = 0.0
@@ -375,6 +387,32 @@ class PoseStabilizer:
             return self._prev
 
         jump = self._median_jump(pose, self._prev)
+        if self.max_step > 0 and jump > max(self.SUSPECT_JUMP_FLOOR, self.max_step * 2.2):
+            # 整块骨架突然出现在别的位置（典型是 ROI 跟丢到背景/天花板，或者
+            # 框到了画面里的第二个人）。单帧就信它会让画面「抽搐」一下再回来，
+            # 所以先挂起：连续几帧都落在同一个新位置才承认人真的挪过去了。
+            if self._suspect is not None and self._median_jump(pose, self._suspect) < self.SUSPECT_MATCH:
+                self._suspect_n += 1
+            else:
+                self._suspect = [list(p) if p else None for p in pose]  # type: ignore[list-item]
+                self._suspect_n = 1
+            self._suspect_block += 1
+            if self._suspect_n < self.SUSPECT_CONFIRM and self._suspect_block < self.SUSPECT_MAX_BLOCK:
+                self.rejected += 1
+                self._hold_until = now + self.hold_seconds
+                return self._prev
+            # 确认（或连续挂起太久）：人确实在快速移动/换位置，重新锁定。
+            # 没有这个兜底，一路小跑或急转身时每帧位置都在变，会永远锁在原地。
+            self._suspect = None
+            self._suspect_n = 0
+            self._suspect_block = 0
+            self._prev = [list(p) if p else None for p in pose]  # type: ignore[list-item]
+            self._hold_until = now + self.hold_seconds
+            return self._prev
+        self._suspect = None
+        self._suspect_n = 0
+        self._suspect_block = 0
+
         if jump > self.jump_threshold and self.max_step <= 0 and self._drift_streak < self.max_hold_drift:
             # 异常漂移帧：剔除，沿用上一帧
             self._drift_streak += 1
