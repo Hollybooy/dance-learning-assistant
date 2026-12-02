@@ -26,6 +26,15 @@ const PRELOAD_AHEAD = 36;
 const POSE_SMOOTH = 0.62;
 const SNAP_THRESHOLD = 0.25;
 
+// 「当前帧掩码还没解出来时沿用上一张」最多沿用几帧。之前是无条件沿用，录制里那一帧
+// 没检测到人（masks.bin 里长度 0，单条回放最多连续 16 帧）时，阴影就冻在上一张轮廓上，
+// 骨架却还在走 —— 观感就是「阴影卡一下，然后彻底不同步」。超过这个帧数宁可先不画阴影。
+const MASK_MAX_LAG = 2;
+
+// 回放帧图片的缓存上限。一条 111 秒的实拍有 3000 多张 480p 的 JPEG，不设上限的话
+// 拖动几次进度条就把几百 MB 的解码位图全留在内存里，长回放会越播越卡。
+const IMAGE_CACHE_LIMIT = 240;
+
 /** 两帧骨架按 alpha 线性插值（visibility 一起插，避免中途出现无可见度的点） */
 function lerpPose(from, to, alpha) {
   if (!from) return to;
@@ -80,7 +89,9 @@ export class ReplayPlayer {
     this.maskCache = createMaskCache(600);
     // 上一帧已解码的轮廓：当前帧还没解出来时先沿用，避免阴影忽隐忽现
     this._selfMaskBmp = null;
+    this._selfMaskIdx = -1;
     this._teachMaskBmp = null;
+    this._teachMaskIdx = -1;
     this._redrawPending = false;
 
     if (!canvas.width || !canvas.height) {
@@ -111,7 +122,9 @@ export class ReplayPlayer {
     this.maskFrames = null;
     this.teachMaskFrames = null;
     this._selfMaskBmp = null;
+    this._selfMaskIdx = -1;
     this._teachMaskBmp = null;
+    this._teachMaskIdx = -1;
     // 换了回放：清掉上一条的平滑状态，否则首帧会从别人的姿势慢慢追过来
     this._smoothAt = null;
     this._smoothPose = null;
@@ -169,6 +182,12 @@ export class ReplayPlayer {
         `/media/sessions/${this.session.id}/frames/${String(index).padStart(5, '0')}.jpg`
       );
       this.images.set(index, image);
+      // 按下标先后淘汰最旧的：预取只往后 36 帧，被淘汰的不会再被立刻用到
+      while (this.images.size > IMAGE_CACHE_LIMIT) {
+        const oldest = this.images.keys().next().value;
+        if (oldest === index) break;
+        this.images.delete(oldest);
+      }
     }
     return image;
   }
@@ -273,9 +292,15 @@ export class ReplayPlayer {
         const bitmap = maskData
           ? this.maskCache.get(`rec:${entry.i}`, async () => maskData)
           : null;
-        if (bitmap) this._selfMaskBmp = bitmap;
-        // 当前帧解码未就绪时沿用上一帧轮廓：宁可滞后一帧，也不让阴影忽隐忽现
-        const activeMask = bitmap || this._selfMaskBmp;
+        if (bitmap) {
+          this._selfMaskBmp = bitmap;
+          this._selfMaskIdx = entry.i;
+        }
+        // 解码没就绪时最多沿用 MASK_MAX_LAG 帧；当前帧本来就没有轮廓（没检测到人）时直接不画，
+        // 否则几秒前的阴影会停在原地，看着就是「卡一下然后和骨骼错开」
+        const lag = entry.i - this._selfMaskIdx;
+        const activeMask =
+          bitmap || (this._selfMaskIdx > 0 && lag >= 0 && lag <= MASK_MAX_LAG ? this._selfMaskBmp : null);
         if (activeMask) drawShadow(ctx, activeMask, rect, '#00e5a0', 0.35);
         else this._scheduleRedraw();
       }
@@ -301,8 +326,17 @@ export class ReplayPlayer {
             const bitmap = teachMask
               ? this.maskCache.get(`teach:${teachFrame.i}`, async () => teachMask)
               : null;
-            if (bitmap) this._teachMaskBmp = bitmap;
-            const activeMask = bitmap || this._teachMaskBmp;
+            if (bitmap) {
+              this._teachMaskBmp = bitmap;
+              this._teachMaskIdx = teachFrame.i;
+            }
+            // 教学帧率只有 15fps，同样只允许沿用两帧（约 0.13 秒）
+            const teachLag = teachFrame.i - this._teachMaskIdx;
+            const activeMask =
+              bitmap ||
+              (this._teachMaskIdx >= 0 && teachLag >= 0 && teachLag <= MASK_MAX_LAG
+                ? this._teachMaskBmp
+                : null);
             const shadowRect = mapShadowRect(flippedTeach, rect, pose, rect);
             if (activeMask && shadowRect) {
               drawShadow(ctx, activeMask, shadowRect, '#ff5c8a', 0.22, true);
@@ -390,7 +424,9 @@ export class ReplayPlayer {
     this.playhead = Math.min(this.duration, Math.max(0, t));
     // 跳转后旧轮廓不再对应当前画面，清掉并预热新位置，等解码完成再补画
     this._selfMaskBmp = null;
+    this._selfMaskIdx = -1;
     this._teachMaskBmp = null;
+    this._teachMaskIdx = -1;
     this._warmMasks(Math.max(0, this._frameIndex(this.playhead)));
     this._draw();
     this._syncBar();

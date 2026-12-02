@@ -227,7 +227,11 @@ def score_frames(
                 good += 1
         buckets.append({"t": round(t, 3), "s": None if similarity is None else round(similarity, 4)})
 
-    ratio = (total / scored) if scored else 0.0
+    # 有效样本太少时（教学区间对不上、骨架缺帧）不写分数：写 0 会让列表里显示
+    # 「跟随度 0%」，那是"没算出来"，不是"跳得差"。
+    if scored < MIN_SAMPLES:
+        return None
+    ratio = total / scored
     return {
         "version": SCORE_VERSION,
         "ratio": round(ratio, 4),

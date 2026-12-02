@@ -98,10 +98,15 @@ class SessionRecorder:
             jpeg, pose, mask, t = item
             self.frame_count += 1
             index = self.frame_count
-            await asyncio.to_thread(
-                (self.dir / "frames" / f"{index:05d}.jpg").write_bytes, jpeg
-            )
-            await loop.run_in_executor(None, self._append_mask, mask or b"")
+            # 单帧落盘失败（磁盘满、路径过长、杀毒软件锁文件）不能让整个写入协程退出：
+            # 协程一死，这次录制就再也写不进任何一帧，stop() 里 await 还会直接抛。
+            try:
+                await asyncio.to_thread(
+                    (self.dir / "frames" / f"{index:05d}.jpg").write_bytes, jpeg
+                )
+                await loop.run_in_executor(None, self._append_mask, mask or b"")
+            except Exception:  # noqa: BLE001
+                logger.exception("写入录制帧失败 session=%s frame=%s", self.id, index)
             self.duration = max(self.duration, round(t, 3))
             self.poses.append({"i": index, "t": round(t, 3), "pose": pose})
 
