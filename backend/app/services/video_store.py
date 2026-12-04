@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..config import SEGMENT_SECONDS, VIDEO_DIR
+from ..config import FRONTEND_DIR, SEGMENT_SECONDS, VIDEO_DIR
 from .media_tools import build_segments, extract_segment_thumbs, probe_duration, title_from_filename
 
 
@@ -45,7 +45,20 @@ class VideoStore:
         if not meta:
             return None
         path = self.folder(video_id) / meta["filename"]
-        return path if path.exists() else None
+        if path.exists():
+            return path
+        # 内置课程：视频本体就在仓库的 assets/media 里，没必要在数据目录再存一份
+        # （跟练、回放都走 /api/videos/{id}/stream，这里指过去就行）
+        rel = meta.get("source_rel")
+        if rel:
+            candidate = (FRONTEND_DIR / rel).resolve()
+            try:
+                candidate.relative_to(FRONTEND_DIR.resolve())
+            except ValueError:
+                return None
+            if candidate.exists():
+                return candidate
+        return None
 
     # ---------- 元数据 ----------
 

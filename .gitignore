@@ -14,6 +14,18 @@ backend/*.log
 backend/*.err
 backend/tmpdl/
 
+# 但随包自带的姿态模型要进仓库：这样 clone 下来不联网也能出骨架
+!backend/models/
+backend/models/*
+!backend/models/pose_landmarker_lite.task
+!backend/models/pose_landmarker_full.task
+!backend/models/person_detection_mediapipe_2023mar.onnx
+!backend/models/pose_estimation_mediapipe_2023mar.onnx
+
+# 内置课程的骨架包（首次启动自动解包到 backend/data/videos），必须进仓库
+!builtin/
+!builtin/poses.zip
+
 # 部署配置（含域名/邮箱）
 .env
 

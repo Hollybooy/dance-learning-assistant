@@ -36,6 +36,7 @@ from .services.pose_engine import live_pose_engine
 from .services.tts import tts
 from .services.video_store import video_store
 from .services.voice_assistant import voice_assistant
+from .services.builtin_bundle import bundle_info
 
 logger = logging.getLogger("dancemate.main")
 
@@ -131,6 +132,10 @@ def _warm_follow_scores() -> None:
 async def lifespan(_: FastAPI):
     ensure_dirs()
     _quiet_windows_disconnect_noise()
+    # 内置课程的骨架/掩码随仓库打包，这里解到数据目录，clone 下来即有教学骨架
+    from .services.builtin_bundle import ensure_builtin_bundles
+
+    ensure_builtin_bundles()
     _check_builtin_courses()
     # 预热放到后台线程：首次运行可能要下载 5~17MB 姿态模型（国内常常很慢甚至超时），
     # 之前 await 它会让整个应用在下载期间不可访问——别人 clone 下来打开页面就是
@@ -179,6 +184,7 @@ async def health():
         "pose": live_pose_engine.info(),
         # 内置课程在本机的导入情况：缺失时前端提示去跑 import_builtin.py
         "builtin": _BUILTIN,
+        "bundle": bundle_info(),
     }
 
 

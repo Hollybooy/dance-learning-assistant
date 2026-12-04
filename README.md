@@ -17,6 +17,22 @@
 
 ## 快速开始
 
+**Windows 用户：双击 `start.bat` 就行了。** 它会自动建虚拟环境、装依赖、启动服务并打开浏览器，
+第二次双击就直接启动（依赖已装好）。没有 Python 会提示去装 3.11。
+
+仓库自带的东西（clone 下来就有，不用联网）：
+
+| 随包内容 | 说明 |
+|---|---|
+| `backend/models/*.task / *.onnx` | 22MB 姿态模型，**不联网也能出骨架** |
+| `builtin/poses.zip`（13MB） | 内置课程的教学骨架 + 掩码 + 分段缩略图，首次启动自动解包 |
+| `assets/media/`（76MB） | 内置课程视频、封面、首屏配图 |
+
+只有**语音指令 / 小教练播报**还需要额外下载（Whisper 145MB、Kokoro 350MB，GitHub 单文件上限放不下）：
+没下载时页面照常可用，语音按钮点了会提示，按 README 里的脚本下载即可。
+
+手动启动（macOS / Linux / 想自己控制环境时）：
+
 ```powershell
 cd dance-learning-assistant\backend
 python -m venv .venv
@@ -31,9 +47,8 @@ python run.py
 > 电脑重启后服务不会自动启动，重新双击即可；如需开机自启，把 `start.bat` 的快捷方式
 > 放到 `shell:startup` 目录（Win+R 输入 `shell:startup`）。
 
-> Python 版本：建议 3.10～3.13。MediaPipe ≥ 0.10.20 / 1.x 已移除 legacy `solutions`，
-> 后端会自动切换到 Tasks API，并在首次使用时下载 `pose_landmarker_lite.task`（约 5.5MB）到
-> `backend/models/`。若下载缓慢，可手动下载后放入该目录。
+> Python 版本：建议 3.10～3.13（实测 3.12 正常）。骨架默认走 MediaPipe，模型缺失时才会
+> 联网下载；仓库已带 MediaPipe 的 `pose_landmarker_lite.task`，正常情况下不需要下载。
 >
 > 国内网络安装依赖可加镜像：`pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt`
 >
