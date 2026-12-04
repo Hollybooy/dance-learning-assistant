@@ -5,8 +5,13 @@ venv
 __pycache__
 *.pyc
 backend/data
-backend/models
 backend/*.log
 backend/*.err
 .env
 README.md
+
+# 姿态模型随仓库带（22MB），镜像里直接用，构建时不用联网下载
+backend/models/*
+!backend/models/pose_landmarker_lite.task
+!backend/models/person_detection_mediapipe_2023mar.onnx
+!backend/models/pose_estimation_mediapipe_2023mar.onnx

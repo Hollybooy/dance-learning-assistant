@@ -18,7 +18,10 @@
 ## 快速开始
 
 **Windows 用户：双击 `start.bat` 就行了。** 它会自动建虚拟环境、装依赖、启动服务并打开浏览器，
-第二次双击就直接启动（依赖已装好）。没有 Python 会提示去装 3.11。
+第二次双击就直接启动（依赖已装好）。没有 Python 会提示去装 3.11/3.12。
+（启动窗口里是英文提示——`.bat` 里写中文在 cmd 下容易乱码，功能说明都在本 README。）
+
+macOS / Linux：`chmod +x start.sh && ./start.sh`。
 
 仓库自带的东西（clone 下来就有，不用联网）：
 
@@ -299,11 +302,19 @@ python run.py
 > `options.num_gpu=0`），GPU 只留给姿态推理。否则 LLM 抢显卡会让在途帧推理变慢、
 > 被服务端 skip，实时骨架出现长尾卡顿。
 
+语音依赖 + 模型都可以一条命令补齐（`start.bat` 首次运行也会自动尝试装语音依赖）：
+
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m pip install -r requirements-voice.txt   # faster-whisper + sounddevice
+.\.venv\Scripts\python.exe -m pip install -r requirements-voice.txt   # faster-whisper / sounddevice / Kokoro 的 G2P
+.\.venv\Scripts\python.exe -m pip install --no-deps kokoro-onnx       # 必须 --no-deps，否则覆盖 DirectML 版 onnxruntime
 .\.venv\Scripts\python.exe download_whisper_model.py                  # 默认 whisper-base，走 hf-mirror
+.\.venv\Scripts\python.exe download_kokoro_model.py                   # 325MB 合成模型 + 音色包，走 hf-mirror
 ```
+
+> 没装语音依赖时页面照常可用（跟练 / 录制 / 回放 / 收藏都不受影响），点语音按钮会提示缺什么。
+> Kokoro 与 Whisper 模型加起来 470MB，超过 GitHub 单文件 100MB 上限，所以只能靠脚本下载，不进仓库。
+
 
 Ollama 与模型不走 pip：
 
