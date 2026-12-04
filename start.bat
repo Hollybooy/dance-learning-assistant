@@ -131,6 +131,10 @@ if exist "builtin\poses.zip" (
 echo.
 echo Starting... the browser opens in 3 seconds, press Ctrl+C to stop.
 echo.
+echo Note: voice models (Whisper 145MB + Kokoro 350MB) are not bundled.
+echo       Need voice? run backend\download_whisper_model.py and
+echo       backend\download_kokoro_model.py once, then restart.
+echo.
 start "" cmd /c "timeout /t 3 >nul && start http://127.0.0.1:8000"
 cd /d "%~dp0backend"
 "%~dp0%VENV%\Scripts\python.exe" run.py
