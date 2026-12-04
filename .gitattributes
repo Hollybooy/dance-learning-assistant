@@ -1,0 +1,17 @@
+# Git 行尾策略：不同人 clone 出来的换行符要一样，否则 .bat 会被 cmd 拆行报错
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh  text eol=lf
+*.py  text eol=lf
+*.js  text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.md  text eol=lf
+*.json text eol=lf
+*.onnx binary
+*.task binary
+*.zip binary
+*.mp4 binary
+*.jpg binary
+*.png binary
