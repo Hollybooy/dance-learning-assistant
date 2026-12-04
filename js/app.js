@@ -5,6 +5,7 @@
  */
 
 import { api, mediaUrl } from './api.js';
+import { apiUrl } from './config.js';
 import {
   buildLocalCourses,
   assetUrl,
@@ -1756,7 +1757,9 @@ async function watchPoseUntilReady(videoId) {
 }
 
 async function ensureTeachPoseLoaded() {
-  if (!state.video || state.video.local || state.teachFrames.length) return;
+  if (!state.video || state.video.local) return;
+  if (String(state.video.id || '').startsWith('local-')) return;
+  if (state.teachFrames.length) return;
   try {
     const meta = await api.getVideo(state.video.id);
     state.video = meta;
@@ -1768,6 +1771,9 @@ async function ensureTeachPoseLoaded() {
 }
 
 async function getTeachFramesFor(videoId) {
+  // 内置课程的 id 是 local-xxx，后端不认识它：以前会真的发出 /api/videos/local-xxx/pose
+  // 拿到 400/404，控制台一片红。它们的骨架要走对应的 backendId，没有就是没有。
+  if (!videoId || String(videoId).startsWith('local-')) return [];
   if (state.teachCache.has(videoId)) return state.teachCache.get(videoId);
   const pose = await api.getPose(videoId);
   const frames = pose.frames || [];
@@ -3291,6 +3297,8 @@ function closeReplayCam() {
 
 function sessionThumb(session) {
   if (session.demo && session.cover) return session.cover;
+  // 抓帧失败/刚按下录制就断开会产生 0 帧的会话，硬拼帧地址只会得到 404 破图
+  if (session.frame_count === 0) return '';
   if (session.thumbnail_url) return mediaUrl(session.thumbnail_url);
   return mediaUrl(`/media/sessions/${session.id}/frames/00001.jpg`);
 }
@@ -3362,8 +3370,9 @@ function renderHistory() {
       row.dataset.id = session.id;
       row.tabIndex = 0;
       row.setAttribute('role', 'button');
+      const thumb = sessionThumb(session);
       row.innerHTML = `
-        <img class="history-row__thumb" src="${sessionThumb(session)}" alt="" loading="lazy" />
+        ${thumb ? `<img class="history-row__thumb" src="${thumb}" alt="" loading="lazy" />` : '<span class="history-row__thumb history-row__thumb--empty"></span>'}
         <span class="history-row__body">
           <b>${escapeHtml(session.title)}</b>
           <small>${formatTime(session.duration)} · ${session.frame_count} 帧 · ${formatDate(session.created_at)}</small>
@@ -5121,6 +5130,31 @@ function syncAutoplayButton() {
 
 /* ------------------------------------------------------------------ 启动 */
 
+/**
+ * 启动时问一次后端"内置课程导入了没有"。
+ *
+ * backend/data 不进 git，所以别人 clone 下来时 js/catalog.js 里写死的 backendId
+ * 全都不存在：内置课程会静默退回本地静态播放——没有教学骨架、没有人物阴影、
+ * 回放的跟随度也算不出来，看起来就像"骨骼识别坏了"。这里把它说出来。
+ */
+async function checkBackendSetup() {
+  try {
+    const res = await fetch(apiUrl('/api/health'));
+    if (!res.ok) return;
+    const health = await res.json();
+    const missing = health?.builtin?.missing || [];
+    if (!missing.length) return;
+    const pose = health?.pose || {};
+    const detail = pose.error ? `；姿态后端：${pose.error}` : '';
+    toast(
+      `内置课程还没导入后端（${missing.length} 个），跟练时没有教学骨架。在项目目录运行 python backend/import_builtin.py 后刷新页面${detail}`,
+      'error'
+    );
+  } catch {
+    /* 后端没起来时 connectVoice 会自己提示，这里不重复 */
+  }
+}
+
 function init() {
   applyTheme(localStorage.getItem('danceplus_theme') || 'light');
   initRail();
@@ -5153,6 +5187,7 @@ function init() {
   loadLibrary().then(sendVoiceTitles, sendVoiceTitles);
   hydrateLocalCourses();
   refreshSessions(false);
+  checkBackendSetup();
   requestAnimationFrame(overlayLoop);
 
   // 兜底：即使路由回调没被触发（内嵌预览等环境），进入页也一定在 3s 后自动进场

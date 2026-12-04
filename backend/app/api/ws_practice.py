@@ -236,8 +236,23 @@ async def practice_socket(ws: WebSocket) -> None:
                 if recorder is None:
                     await send_json({"type": "error", "message": "当前没有进行中的录制"})
                     continue
+                recorder_id = recorder.id
                 meta = await recorder.stop()
                 recorder = None
+                if not meta.get("frame_count"):
+                    # 一帧都没抓到（按下录制就断线/摄像头没起来）：
+                    # 留一条 0 帧的会话只会在 History 里显示破图和「0 帧」，
+                    # 直接清掉并把原因告诉前端。
+                    from ..services.session_store import session_store
+
+                    session_store.delete(recorder_id)
+                    await send_json(
+                        {
+                            "type": "error",
+                            "message": "这一遍没有抓到任何画面（摄像头或网络中断），未保存回放",
+                        }
+                    )
+                    continue
                 # 跟随度放到后台算（读两端 pose.json 再做 DTW，几十到几百毫秒），
                 # 先回包让前端立刻跳回放页，History 的进度条随后自动带上分数
                 asyncio.create_task(asyncio.to_thread(score_session, meta["id"]))

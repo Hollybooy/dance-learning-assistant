@@ -1814,6 +1814,12 @@ body.is-home .home-dock { display: block; }
   flex-shrink: 0;
 }
 .history-row__body { flex: 1; min-width: 0; }
+/* 0 帧的会话（按下录制就断开）没有缩略图，占位保持行高一致 */
+.history-row__thumb--empty {
+  display: block;
+  background: repeating-linear-gradient(135deg, var(--sage-deep) 0 6px, transparent 6px 12px);
+  opacity: 0.5;
+}
 .history-row__body b {
   display: block;
   font-size: 13px;

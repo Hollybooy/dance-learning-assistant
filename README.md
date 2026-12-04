@@ -428,6 +428,28 @@ dance-learning-assistant/
 （`SHOW_DEMO_SESSIONS = false`）：它们没有真实录制文件、分数是写死的，
 打开后会带「演示」角标。真实录制来自跟练页的录制按钮，保存在 `backend/data/sessions/`。
 
+### 想让内置课程也有教学骨架？跑一次 import_builtin
+
+上面说过内置课程默认「不经过后端」。如果你希望古风燃脂 / 各舞种课程也能看到教学骨架、
+人物阴影和跟随度，需要把 `assets/media` 里的素材导入后端分析一遍：
+
+```bash
+# 先启动后端（另开一个窗口），然后：
+python backend/import_builtin.py
+```
+
+脚本会复用已有的同名视频、上传缺的、等骨架分析完成，并把生成的 ID 回填到
+`js/catalog.js` 的 `backendId`（所以导入后 `git diff js/catalog.js` 会有改动，
+这是正常的——但注意**这些 ID 只在你本机的 `backend/data` 里有效**）。
+
+`backend/data` 和 `backend/models` 都不进 git，所以别人 clone 下来时这些 ID 必然
+对不上：课程会静默退成本地静态播放（没有骨架），以前控制台只会出现一堆
+`/api/videos/xxxx 404`。现在后端启动时会扫一遍 `js/catalog.js`：
+
+- 缺哪个就在 cmd 里 WARNING `内置课程骨架未导入：['39182f8bdb23', ...]`
+- `GET /api/health` 的 `builtin.missing` 里列出缺失的 ID
+- 前端启动时弹一条提示，直接告诉你跑 `python backend/import_builtin.py`
+
 首屏与关于页的配图是本地静态图（`assets/media/hero-*.jpg`），不依赖任何外链图床。
 
 ## 部署（Docker + Caddy，自动 HTTPS）

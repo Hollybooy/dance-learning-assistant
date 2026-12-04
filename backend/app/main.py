@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from contextlib import asynccontextmanager
 
@@ -33,12 +34,15 @@ from .config import (
 )
 from .services.pose_engine import live_pose_engine
 from .services.tts import tts
+from .services.video_store import video_store
 from .services.voice_assistant import voice_assistant
 
 logger = logging.getLogger("dancemate.main")
 
 # /diag.html 上报的浏览器自检结果（只在内存里保留最近一次，用于对照 /api/perf）
 _DIAG: dict = {}
+# 内置课程（js/catalog.js 的 backendId）在本机的导入情况，见 _check_builtin_courses()
+_BUILTIN: dict = {"linked": 0, "missing": []}
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -51,6 +55,57 @@ def _warmup_pose_engine() -> None:
     live_pose_engine.estimate_sync_with_mask(frame)
     # 预热帧含着色器编译（DirectML 首次可达数百毫秒），别让它污染 /api/perf 的平均耗时
     live_pose_engine.reset_perf()
+
+
+def _quiet_windows_disconnect_noise() -> None:
+    """Windows 上浏览器中断 Range 请求时，asyncio 会打一堆 ConnectionResetError 红字。
+
+    它来自 proactor 的 _call_connection_lost（客户端已断开后再 shutdown socket），
+    对功能没有任何影响，但会把 cmd 窗口刷成一片红色，看起来像程序崩了。
+    """
+    if not isinstance(asyncio.get_event_loop_policy(), asyncio.WindowsProactorEventLoopPolicy):
+        return
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def handler(loop_obj, context):  # type: ignore[no-untyped-def]
+        exc = context.get("exception")
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+            return
+        if previous is not None:
+            previous(loop_obj, context)
+        else:
+            loop_obj.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
+def _check_builtin_courses() -> None:
+    """检查内置课程（js/catalog.js 里的 backendId）在本机数据目录里是否存在。
+
+    backend/data 不进 git，所以别人 clone 下来时这些 ID 一定不存在：课程会静默
+    退回"纯视频播放"（没有教学骨架、没有阴影、跟随度算不出来）。这里提前把情况
+    打进日志并在 /api/health 里暴露，前端会提示去跑 import_builtin.py。
+    """
+    global _BUILTIN
+    catalog = FRONTEND_DIR / "js" / "catalog.js"
+    try:
+        text = catalog.read_text(encoding="utf-8")
+    except OSError:
+        return
+    linked = re.findall(r"backendId:\s*'([0-9a-zA-Z_-]+)'", text)
+    known = {item["id"] for item in video_store.list()}
+    missing = [video_id for video_id in linked if video_id not in known]
+    _BUILTIN = {"linked": len(linked), "missing": missing}
+    if missing:
+        logger.warning(
+            "内置课程骨架未导入：%s 在后端不存在（共 %s 个关联课程缺 %s 个）。"
+            "课程会回退成纯视频播放。运行 python backend/import_builtin.py 可补齐。",
+            missing,
+            len(linked),
+            len(missing),
+        )
+
 
 
 def _warm_follow_scores() -> None:
@@ -75,6 +130,8 @@ def _warm_follow_scores() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_dirs()
+    _quiet_windows_disconnect_noise()
+    _check_builtin_courses()
     # 预热放到后台线程：首次运行可能要下载 5~17MB 姿态模型（国内常常很慢甚至超时），
     # 之前 await 它会让整个应用在下载期间不可访问——别人 clone 下来打开页面就是
     # "连接被拒绝"，看起来像项目根本跑不起来，其实是卡在模型下载上。
@@ -116,7 +173,13 @@ app.include_router(ws_practice.router)
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "service": "dancemate", "pose": live_pose_engine.info()}
+    return {
+        "status": "ok",
+        "service": "dancemate",
+        "pose": live_pose_engine.info(),
+        # 内置课程在本机的导入情况：缺失时前端提示去跑 import_builtin.py
+        "builtin": _BUILTIN,
+    }
 
 
 @app.post("/api/diag")
