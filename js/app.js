@@ -1976,6 +1976,14 @@ const live = new LivePoseStream({
       $('rail-state').textContent = '离线';
     }
   },
+  onError: (text) => {
+    // 姿态后端起不来（模型没下载到、onnxruntime 缺失、DirectML 初始化失败）时，
+    // 画面上一个骨架都不会出现，也没有报错——必须在这里把原因说清楚，否则用户
+    // 只会觉得"识别坏了"。toast 只活 3.6 秒，同时把连接状态也改掉。
+    toast(text, 'error');
+    setConn(false, '姿态识别不可用');
+    $('rail-state').textContent = '姿态识别不可用';
+  },
   onRecordState: ({ recording, title, session }) => {
     state.recording = recording;
     const button = $('record-btn');

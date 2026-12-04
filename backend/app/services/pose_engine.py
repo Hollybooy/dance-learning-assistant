@@ -177,6 +177,8 @@ class PoseEngine:
             "providers": ["CPUExecutionProvider"],
             "device": "CPU",
             "loaded": self._pose is not None,
+            # 从 ONNX 降级过来的原因（为空表示没降级）
+            "error": POSE_INIT_ERROR,
         }
 
     def reset_perf(self) -> None:
@@ -247,7 +249,12 @@ def create_pose_engine(**kwargs):
     """按 DANCEMATE_POSE_BACKEND 选择 MediaPipe 或 ONNX Runtime（GPU）实现。
 
     auto：装了 onnxruntime 且两个 ONNX 模型都在本地时才走 GPU，否则回退 MediaPipe。
+    任何一步失败都不让应用起不来：ONNX 初始化失败（没装 onnxruntime、模型下载不到、
+    DirectML 初始化异常）会自动降级到 MediaPipe，并把原因记进 POSE_INIT_ERROR，
+    前端与本机日志都能看到，而不是"画面上什么骨架都没有"。
     """
+    global POSE_INIT_ERROR
+
     backend = POSE_BACKEND
     if backend == "auto":
         import importlib.util
@@ -256,12 +263,20 @@ def create_pose_engine(**kwargs):
 
         backend = "onnx" if importlib.util.find_spec("onnxruntime") and onnx_models_ready() else "mediapipe"
     if backend == "onnx":
-        from .onnx_pose import OnnxPoseEngine
+        try:
+            from .onnx_pose import OnnxPoseEngine
 
-        logger.info("姿态推理后端：ONNX Runtime（provider=%s）", ORT_PROVIDER)
-        return OnnxPoseEngine(**kwargs)
+            logger.info("姿态推理后端：ONNX Runtime（provider=%s）", ORT_PROVIDER)
+            return OnnxPoseEngine(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            POSE_INIT_ERROR = f"ONNX 后端不可用（{exc}），已回退 MediaPipe"
+            logger.warning("%s", POSE_INIT_ERROR)
     logger.info("姿态推理后端：MediaPipe（CPU）")
     return PoseEngine(**kwargs)
+
+
+# 最近一次后端降级的原因（空字符串表示按预期选到后端）；/api/health 与前端横幅会读它
+POSE_INIT_ERROR = ""
 
 
 # 实时链路共享引擎：所有 WebSocket 会话串行使用，保证 CPU 不被多路抢占；

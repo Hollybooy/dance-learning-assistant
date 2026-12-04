@@ -293,7 +293,9 @@ export class LivePoseStream {
       this.recording = false;
       this.onRecordState?.({ recording: false, session: message.session });
     } else if (message.type === 'error') {
-      this.onStatus?.(message.message);
+      // 服务端推理异常（模型缺失/下载失败最常见）：把 hint 也带上，别只丢一行栈信息
+      this.onStatus?.(`识别失败：${message.message}`);
+      this.onError?.(message.hint ? `${message.message}（${message.hint}）` : message.message);
     }
   }
 

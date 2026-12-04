@@ -75,10 +75,18 @@ def _warm_follow_scores() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_dirs()
-    try:
-        await asyncio.to_thread(_warmup_pose_engine)
-    except Exception:  # noqa: BLE001
-        logging.getLogger("dancemate.startup").exception("姿态引擎预热失败，首帧会稍慢")
+    # 预热放到后台线程：首次运行可能要下载 5~17MB 姿态模型（国内常常很慢甚至超时），
+    # 之前 await 它会让整个应用在下载期间不可访问——别人 clone 下来打开页面就是
+    # "连接被拒绝"，看起来像项目根本跑不起来，其实是卡在模型下载上。
+    def _warm_pose() -> None:
+        try:
+            _warmup_pose_engine()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("dancemate.startup").exception(
+                "姿态引擎预热失败：首帧会现场加载；若模型没下载成功，前端会弹出原因"
+            )
+
+    threading.Thread(target=_warm_pose, name="pose-warm", daemon=True).start()
     if TTS_BACKEND == "kokoro":
         # 后台加载 Kokoro（首次还可能要下 350MB），不拖慢启动；未就绪时前端用浏览器语音
         threading.Thread(target=tts.warm, name="tts-warm", daemon=True).start()

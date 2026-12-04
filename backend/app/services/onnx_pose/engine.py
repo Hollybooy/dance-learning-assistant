@@ -133,6 +133,8 @@ class OnnxPoseEngine:
         self._device_label = ""
         self._infer_ms_ema = 0.0
         self._frames = 0
+        # 模型/EP 初始化失败的原因；非空时 /api/perf 与前端横幅会显示，便于别人排查
+        self.init_error = ""
 
     def _ensure_model(self) -> None:
         if self._pose is not None:
@@ -140,7 +142,18 @@ class OnnxPoseEngine:
         with self._lock:
             if self._pose is not None:
                 return
-            pose_path, det_path = ensure_onnx_pose_models()
+            try:
+                pose_path, det_path = ensure_onnx_pose_models()
+            except Exception as exc:  # noqa: BLE001
+                # 模型文件不在仓库里（backend/models/ 被 .gitignore 忽略），首次运行要联网下载。
+                # 下载失败时给出可执行的提示，而不是让每一帧都抛一个看不懂的堆栈。
+                self.init_error = (
+                    f"ONNX 姿态模型不可用：{exc}。"
+                    "可运行 python download_onnx_models.py 重试，"
+                    "或手动把模型放进 backend/models/，"
+                    "或设 DANCEMATE_POSE_BACKEND=mediapipe 改用 MediaPipe。"
+                )
+                raise RuntimeError(self.init_error) from exc
             det_net = OrtNet(str(det_path), provider=self._provider)
             pose_net = OrtNet(str(pose_path), provider=self._provider)
             # 阈值比 Zoo 默认值（0.5）低一档：暗光/半身入镜时 ONNX 静态模型容易
@@ -581,6 +594,7 @@ class OnnxPoseEngine:
             "track_rejects": self._track_rejects,
             "track_holds": self._track_holds,
             "hit_rate": round(1 - self._miss_frames / frames, 3) if frames else 0.0,
+            "error": self.init_error,
         }
 
     # ---------- 同步接口 ----------

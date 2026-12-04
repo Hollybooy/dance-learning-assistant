@@ -87,6 +87,8 @@ async def practice_socket(ws: WebSocket) -> None:
         # 最近一次稳定后的骨架与人物掩码：录制与推理解耦后，录制帧就用它们
         "latest_pose": None,
         "latest_mask": None,
+        # 推理异常只报一次给前端，避免逐帧刷包
+        "reported_error": False,
     }
     recorder: Optional[SessionRecorder] = None
     stabilizer = PoseStabilizer(POSE_SMOOTH)
@@ -136,9 +138,24 @@ async def practice_socket(ws: WebSocket) -> None:
             state["dropped"] = 0
         except (WebSocketDisconnect, RuntimeError):
             state["closed"] = True
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             _LINK["errors"] += 1
             logger.exception("实时推理失败")
+            # 只报一次：模型没下载到、onnxruntime 缺失这类问题会每帧都失败，
+            # 逐帧回包会把 WebSocket 刷爆，而前端至少要拿到一条能看懂的原因。
+            if not state["reported_error"]:
+                state["reported_error"] = True
+                try:
+                    await send_json(
+                        {
+                            "type": "error",
+                            "message": f"姿态识别失败：{exc}",
+                            "hint": "若刚 clone 项目，请先运行 python download_onnx_models.py，"
+                            "或设 DANCEMATE_POSE_BACKEND=mediapipe",
+                        }
+                    )
+                except Exception:  # noqa: BLE001 - 连接已断
+                    state["closed"] = True
         finally:
             state["busy"] = False
 

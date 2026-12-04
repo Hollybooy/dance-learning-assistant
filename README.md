@@ -47,6 +47,33 @@ python run.py
 > 上传的视频会自动用内置 ffmpeg（imageio-ffmpeg）转码为 **H.264 + AAC + faststart**：
 > 微信/手机拍摄的视频常见 HEVC 编码，Chrome 桌面版无法解码（表现为黑屏、进度条不动）。
 
+## 别人 clone 下来"没有骨架"？先看这一节
+
+仓库里**不包含模型文件**（`backend/models/` 在 `.gitignore` 里，ONNX 姿态模型 5.6MB + 12MB、
+Kokoro 350MB、Whisper 100~500MB），第一次运行必须联网下载。骨架出不来，按顺序排查：
+
+1. **看 `/api/perf` 的 `pose` 字段**（或启动日志第一屏）：
+   - `backend: "onnx"`、`device` 是显卡、`providers` 含 `DmlExecutionProvider` → 正常。
+   - `error` 非空 → 后端已经降级或模型没就绪，里面写着具体原因。
+2. **ONNX 模型没下载成功**（国内直连 GitHub 经常失败）：
+   ```powershell
+   cd backend
+   .\.venv\Scripts\python.exe download_onnx_models.py
+   ```
+   或手动下载这两个文件放进 `backend/models/`：
+   `pose_estimation_mediapipe_2023mar.onnx`、`person_detection_mediapipe_2023mar.onnx`
+   （来源：https://github.com/opencv/opencv_zoo/tree/main/models ）。
+3. **没装 `onnxruntime`**：`DANCEMATE_POSE_BACKEND` 默认是 `auto`，会回退 MediaPipe（CPU），
+   此时还要下载 `pose_landmarker_lite.task`（5.5MB，`storage.googleapis.com`，国内可能不通），
+   同样可以手动放进 `backend/models/`。
+4. **非 Windows 系统**：`onnxruntime-directml` 只有 Windows 包；macOS / Linux 由 requirements
+   自动装 CPU 版 `onnxruntime`，能跑但没有 DirectML 加速（约 10ms/帧）。
+5. **摄像头被浏览器拦了**：`getUserMedia` 只在 `http://localhost`、`http://127.0.0.1` 或 HTTPS
+   下可用。从局域网用 `http://192.168.x.x:8000` 打开页面，页面上不会有任何骨架（页面底部会
+   提示摄像头不可用），和后端模型无关。
+6. **姿态失败时前端会弹提示**：服务端推理异常只回一次 `{"type":"error"}`，页面右下角 toast
+   会显示原因和下一步该做什么，不再是"静默无骨架"。
+
 ## 前端开发预览（改完自动刷新）
 
 只改 HTML / CSS / JS 时，不必重启后端，用仓库自带的标准库开发服务器即可：

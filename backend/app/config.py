@@ -26,13 +26,15 @@ POSE_MODEL_COMPLEXITY = int(os.getenv("DANCEMATE_POSE_COMPLEXITY", "0"))
 # Tasks API 模型变体：lite / full
 POSE_MODEL_VARIANT = os.getenv("DANCEMATE_POSE_MODEL", "lite")
 
-# 推理后端：onnx（默认，GPU/DirectML）/ mediapipe / auto（有 ONNX Runtime 与模型时走 ONNX）
+# 推理后端：auto（默认，有 ONNX Runtime 与模型时走 ONNX，否则回退 MediaPipe）/ onnx / mediapipe
+# 默认必须是 auto：仓库里不带模型文件（backend/models/ 在 .gitignore 里），别人 clone 下来
+# 直接 run.py 时没有 ONNX 模型，写死 onnx 会让每一帧都在下载/报错，画面上连骨架都不出现。
 # 资源分工（刻意为之）：姿态推理独占 GPU，whisper / Kokoro / Ollama 全在 CPU。
 # 两条链路不抢资源——语音识别或播报占满 CPU 时，实时骨架仍在 GPU 上跑。
 # 取舍：ONNX 逐帧独立推理、没有 MediaPipe 的跨帧跟踪，暗光/头部出画时丢帧更多
 # （322 帧实测：38% vs 12%，放宽阈值后约 30%），已由稳定器补帧 + 前端渐隐缓解；
 # 暗光场景想更稳可临时设 DANCEMATE_POSE_BACKEND=mediapipe。
-POSE_BACKEND = os.getenv("DANCEMATE_POSE_BACKEND", "onnx").strip().lower()
+POSE_BACKEND = os.getenv("DANCEMATE_POSE_BACKEND", "auto").strip().lower()
 
 # ONNX Runtime 执行提供程序：dml（默认，Windows GPU）/ cuda / cpu
 # 运行时没有对应 EP 会自动回退 CPU（见 onnx_pose/ort_net.py），跨平台安全。
