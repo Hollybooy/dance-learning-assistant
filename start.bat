@@ -3,12 +3,19 @@ rem ---------------------------------------------------------------
 rem  DanceMate one-click launcher (kept ASCII-only on purpose:
 rem  a UTF-8 .bat is mis-parsed by cmd.exe on Chinese Windows).
 rem  Usage: double-click. Second time it just starts the server.
+rem
+rem  Runtime order:
+rem    1. backend\.py312\python.exe  (embedded 3.12, mediapipe 0.10.35)
+rem    2. backend\.venv              (created on demand)
+rem  The embedded runtime wins because pip only ships mediapipe 0.10.30 for
+rem  Python 3.13, which dies on load with "function 'free' not found".
 rem ---------------------------------------------------------------
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set "VENV=backend\.venv"
 set "PY=%VENV%\Scripts\python.exe"
+set "PORTABLE=backend\.py312\python.exe"
 set "MIRROR=-i https://pypi.tuna.tsinghua.edu.cn/simple --timeout 60"
 
 echo ============================================================
@@ -17,6 +24,23 @@ echo   URL: http://127.0.0.1:8000
 echo   Close this window to stop the server.
 echo ============================================================
 echo.
+
+rem ---------- 0. preferred runtime: embedded Python 3.12 ----------
+set "RUNTIME="
+if exist "%PORTABLE%" (
+  "%PORTABLE%" -c "import fastapi, uvicorn, mediapipe, cv2" >nul 2>nul
+  if not errorlevel 1 (
+    set "RUNTIME=portable"
+    set "PY=%PORTABLE%"
+  )
+)
+
+if "%RUNTIME%"=="portable" (
+  echo [1/5] Portable runtime ready ^(backend\.py312, mediapipe 0.10.35^).
+  echo [2/5] Requirements bundled with the portable runtime.
+  echo [3/5] Voice stack: optional, install into backend\.py312 if needed.
+  goto :models
+)
 
 rem ---------- 1. virtualenv: missing or wrong Python version -> rebuild ----------
 set "PYOK="
@@ -112,6 +136,7 @@ if errorlevel 1 (
   if errorlevel 1 echo       [WARN] DirectML still unavailable, pose inference will use CPU.
 )
 
+:models
 rem ---------- 4. pose models (shipped with the repo) ----------
 if exist "backend\models\pose_landmarker_lite.task" (
   echo [4/5] Pose model ready ^(MediaPipe, bundled^).
@@ -137,7 +162,7 @@ echo       backend\download_kokoro_model.py once, then restart.
 echo.
 start "" cmd /c "timeout /t 3 >nul && start http://127.0.0.1:8000"
 cd /d "%~dp0backend"
-"%~dp0%VENV%\Scripts\python.exe" run.py
+"%~dp0%PY%" run.py
 echo.
 echo Server stopped. If you saw a red traceback above, screenshot the window.
 pause

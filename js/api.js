@@ -37,39 +37,12 @@ export const api = {
 
   streamUrl: (id) => apiUrl(`/api/videos/${id}/stream`),
 
-  deleteVideo: (id) =>
-    fetch(apiUrl(`/api/videos/${id}`), { method: 'DELETE' }).then(parse),
-
   listSessions: () => fetch(apiUrl('/api/sessions')).then(parse),
 
   getSession: (id) => fetch(apiUrl(`/api/sessions/${id}`)).then(parse),
 
-  /** 跟随度（关节夹角 + DTW 对齐）由后端统一计算，前端不再自己算，避免两处口径不一致 */
-  getFollow: (id, refresh = false) =>
-    fetch(apiUrl(`/api/sessions/${id}/follow${refresh ? '?refresh=1' : ''}`)).then(parse),
-
   deleteSession: (id) =>
     fetch(apiUrl(`/api/sessions/${id}`), { method: 'DELETE' }).then(parse),
-
-  /**
-   * 本地 Kokoro 语音合成：返回 WAV Blob。
-   * 10s 超时（含首次加载模型），失败由调用方回退浏览器 speechSynthesis。
-   */
-  synthesizeSpeech(text, speed = 1.0) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    return fetch(apiUrl('/api/voice/tts'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, speed }),
-      signal: controller.signal,
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error(`TTS ${res.status}`);
-        return res.blob();
-      })
-      .finally(() => clearTimeout(timer));
-  },
 
   /** 带进度的上传（XHR 便于展示进度）。 */
   uploadVideo(file, onProgress) {

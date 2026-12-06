@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 from ..config import BACKEND_DIR
@@ -40,17 +42,64 @@ _ONNX_MODELS = {
 }
 
 
+def _ascii_mirror_dir() -> Path:
+    """挑一个纯 ASCII 的镜像目录（按顺序取第一个可写的）。"""
+    override = os.getenv("DANCEMATE_MODEL_MIRROR")
+    if override:
+        return Path(override).expanduser()
+    candidates = [
+        Path("D:/DanceMateRuntime/models"),
+        Path(os.getenv("LOCALAPPDATA") or Path.home()) / "DanceMate" / "models",
+        Path(tempfile.gettempdir()) / "DanceMate" / "models",
+    ]
+    for cand in candidates:
+        try:
+            str(cand).encode("ascii")
+        except UnicodeEncodeError:
+            continue
+        return cand
+    return Path(tempfile.gettempdir()) / "DanceMate" / "models"
+
+
+def ascii_safe(path: Path) -> Path:
+    """MediaPipe 的 C++ 层用窄字符打开文件，路径含中文时必报
+    ``Unable to open file``。把模型镜像（硬链接优先）到纯 ASCII 目录再交给它。"""
+    src = Path(path)
+    try:
+        str(src.resolve()).encode("ascii")
+        return src
+    except UnicodeEncodeError:
+        pass
+    if not src.exists():
+        return src
+    target = _ascii_mirror_dir() / src.name
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() and target.stat().st_size == src.stat().st_size:
+            return target
+        if target.exists():
+            target.unlink()
+        try:
+            os.link(src, target)  # 同盘硬链接，不占额外空间
+        except OSError:
+            shutil.copy2(src, target)
+        return target
+    except OSError:
+        return src
+
+
 def ensure_pose_model(variant: str = "lite") -> Path:
     """返回模型路径，缺失时自动下载（约 5.5MB）。"""
     name, url = _MODELS.get(variant, _MODELS["lite"])
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     target = MODEL_DIR / name
-    return fetch_file(
+    resolved = fetch_file(
         url_candidates(url),
         target,
         timeout=60,
         hint=f"姿态模型 {name}（也可手动下载放到 {MODEL_DIR}）",
     )
+    return ascii_safe(resolved)
 
 
 def _download(target: Path, url: str, hint: str) -> Path:

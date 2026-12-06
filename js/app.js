@@ -5,7 +5,6 @@
  */
 
 import { api, mediaUrl } from './api.js';
-import { apiUrl } from './config.js';
 import {
   buildLocalCourses,
   assetUrl,
@@ -14,59 +13,28 @@ import {
   SLICE_SECONDS,
 } from './catalog.js';
 import {
-  contentRect,
+  fitRect,
   drawPose,
   mapPose,
   poseAt,
   flipX,
-  smoothPose,
   createMaskCache,
   drawShadow,
   mapShadowRect,
   parseMaskBin,
-  isTeleport,
 } from './pose.js';
 import { LivePoseStream } from './live.js';
 import { ReplayPlayer } from './replay.js';
 
-import { $, $$, sleep, escapeHtml } from './core/dom.js';
-import { formatTime, formatDate } from './core/format.js';
-import { readJson, writeJson, readFlag, writeFlag } from './core/storage.js';
-import { toast, showLoader, setLoaderText, hideLoader } from './core/toast.js';
-import { LOW_GPU, applyRenderTier } from './core/gpu.js';
-import {
-  perf,
-  configurePerfHud,
-  syncPerfHud,
-  initPerfHud,
-  startTeachFps,
-  stopTeachFps,
-} from './core/perf-hud.js';
-import {
-  configureCoachVoice,
-  showCoachTip,
-  hideCoachTip,
-  speakText,
-  speakCoachTip,
-  stopCoachVoice,
-} from './voice/coach-voice.js';
-
-/* ------------------------------------------------------------- 渲染档位 */
-
-// 软件渲染时给 <html> 加 .is-lowgpu 并设 window.__dmLowGpu（live.js 据此降档），
-// 检测逻辑与理由见 core/gpu.js
-applyRenderTier();
+const $ = (id) => document.getElementById(id);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const FAV_KEY = 'danceplus_favorites_v1';
 const USER_KEY = 'danceplus_user_v1';
 const SETTINGS_KEY = 'danceplus_settings_v1';
-const PERF_KEY = 'danceplus_perf_hud_v1'; // 性能面板是调试项，单独存，避免沿用旧配置里的 true
 const FRIENDS_KEY = 'danceplus_friends_v1';
 const PROFILE_STATS_KEY = 'danceplus_profile_stats_v1';
-/** 统计口径版本：改了「算什么」就 +1，旧累加器作废（避免脏数据带进新口径）。 */
-const STATS_VERSION = 2;
-/** counted 只保留最近这么多条 id，防止 localStorage 无限增长。 */
-const STATS_MAX_COUNTED = 800;
 const PLAYBACK_RATES = [0.75, 0.9, 1, 1.25, 1.5];
 const ROUTES = ['cover', 'home', 'classes', 'class', 'learning', 'history', 'about', 'correct', 'profile'];
 const STAGE_ROUTES = new Set(['learning', 'correct']);
@@ -88,32 +56,20 @@ const DEFAULT_SETTINGS = {
   skeleton: true,
   shadows: true,
   countdown: 3,
-  autoplayNext: false,
+  autoplayNext: true,
   dockDelay: 1500,
-  voiceTips: true,
-  voiceCommands: true,
-  autoplay: true,
-  coachRate: 0.98,
-  showPerf: false,
 };
 
 const state = {
   videos: [],
-  remoteVideos: [],
   localCourses: buildLocalCourses(),
   video: null,
   segments: [],
   current: 0,
   teachFrames: [],
   teachCache: new Map(),
-  livePose: null, // 显示用（每帧插值后的）骨架
-  livePoseRaw: null, // 最新一次推理结果
-  livePoseAt: 0,
+  livePose: null,
   liveMask: null,
-  liveStale: false, // 当前骨架是否为「丢帧补齐」的沿用帧
-  liveHeldMs: 0, // 已沿用多久（服务端口径，用于埋点/调试）
-  liveStaleAt: 0, // 本帧补帧的起点（本地时钟），淡出按 60fps 连续计算
-  liveHoldMs: 0, // 补帧上限（由后端下发）
   compare: true,
   skeleton: true,
   shadows: true,
@@ -127,10 +83,9 @@ const state = {
   user: loadUser(),
   settings: loadSettings(),
   friends: loadFriends(),
-  statsAcc: loadProfileStats(),
+  demoStats: loadProfileStats(),
   overlayMode: false,
   arcIndex: 0,
-  arcPos: 0, // 轮播的连续位置（拖拽时是小数值）
   arcTimer: 0,
   dockVisible: false,
 };
@@ -143,16 +98,68 @@ const shell = $('app-shell');
 const main = $('app-main');
 
 /* ------------------------------------------------------------------ 基础工具 */
-// $ / $$ / sleep / escapeHtml / 格式化 / 提示 / 加载遮罩 / 渲染档位 都在 js/core/*，
-// 这里只保留与业务状态绑定的读写。
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(
+    /[&<>"']/g,
+    (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]
+  );
+}
+
+function formatTime(seconds) {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  const m = String(Math.floor(total / 60)).padStart(2, '0');
+  const s = String(total % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function toast(message, type = 'info') {
+  const stack = $('toast-stack');
+  const item = document.createElement('div');
+  item.className = `toast${type === 'error' ? ' is-error' : ''}`;
+  item.textContent = message;
+  stack.appendChild(item);
+  setTimeout(() => item.remove(), 3600);
+}
+
+function showLoader(text, percent = 0) {
+  $('loader-text').textContent = text;
+  $('loader-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  $('loader').hidden = false;
+}
+
+function setLoaderText(text, percent) {
+  $('loader-text').textContent = text;
+  if (percent != null) $('loader-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
+}
+
+function hideLoader() {
+  $('loader').hidden = true;
+}
 
 function loadFavs() {
-  const raw = readJson(FAV_KEY, {});
-  return { videos: raw?.videos || [], sessions: raw?.sessions || [] };
+  try {
+    const raw = JSON.parse(localStorage.getItem(FAV_KEY) || '{}');
+    return { videos: raw.videos || [], sessions: raw.sessions || [] };
+  } catch {
+    return { videos: [], sessions: [] };
+  }
 }
 
 function saveFavs() {
-  writeJson(FAV_KEY, state.favs);
+  localStorage.setItem(FAV_KEY, JSON.stringify(state.favs));
 }
 
 function toggleFav(kind, id) {
@@ -173,27 +180,30 @@ function loadUser() {
     avatar: '',
     loggedIn: false,
   };
-  const raw = readJson(USER_KEY, null);
-  return raw ? { ...fallback, ...raw } : fallback;
+  try {
+    const raw = JSON.parse(localStorage.getItem(USER_KEY) || 'null');
+    return raw ? { ...fallback, ...raw } : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function saveUser() {
-  writeJson(USER_KEY, state.user);
+  localStorage.setItem(USER_KEY, JSON.stringify(state.user));
   renderUserChrome();
 }
 
 function loadSettings() {
-  const raw = readJson(SETTINGS_KEY, {}) || {};
-  return {
-    ...DEFAULT_SETTINGS,
-    ...raw,
-    autoplayNext: false,
-    showPerf: readFlag(PERF_KEY),
-  };
+  try {
+    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+    return { ...DEFAULT_SETTINGS, ...raw, autoplayNext: true };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
 }
 
 function saveSettings() {
-  writeJson(SETTINGS_KEY, state.settings);
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
 }
 
 function loadFriends() {
@@ -201,37 +211,34 @@ function loadFriends() {
     { name: 'Mia', status: '正在练习 Hip-Hop', online: true },
     { name: 'Leo', status: '今天已完成 2 段跟练', online: false },
   ];
-  const raw = readJson(FRIENDS_KEY, null);
-  return Array.isArray(raw) && raw.length ? raw : seeded;
+  try {
+    const raw = JSON.parse(localStorage.getItem(FRIENDS_KEY) || 'null');
+    return Array.isArray(raw) && raw.length ? raw : seeded;
+  } catch {
+    return seeded;
+  }
 }
 
-/**
- * 学习时长累加器。
- *
- * 只增不减：每段回放第一次进入列表时把时长累加进去，之后即使回放被删除，
- * 已累计的时长也不会回退（用户要的是"练过多少"，不是"现在存着多少"）。
- * counted 记录已经统计过的回放 id，避免刷新列表时重复累加。
- */
 function loadProfileStats() {
-  const saved = readJson(PROFILE_STATS_KEY, null);
-  // v2 起只统计真实回放（示例数据不计入），版本不符就整份重来
-  const legacy = saved?.v !== STATS_VERSION || !Array.isArray(saved?.counted);
-  const total = Number(saved?.total);
-  const master = Number(saved?.master);
-  return {
-    total: !legacy && Number.isFinite(total) && total > 0 ? total : 0,
-    master: !legacy && Number.isFinite(master) && master > 0 ? master : 0,
-    counted: legacy ? [] : saved.counted.filter((id) => typeof id === 'string'),
+  try {
+    const saved = JSON.parse(localStorage.getItem(PROFILE_STATS_KEY) || 'null');
+    if (saved && Number.isFinite(saved.total)) return saved;
+  } catch {
+    /* 重新生成演示数据 */
+  }
+  const total = Math.floor(25 * 60 + Math.random() * 145 * 60);
+  const stats = {
+    total,
+    master: Math.floor(10 * 60 + Math.random() * Math.min(total - 60, 95 * 60)),
+    count: Math.floor(1 + Math.random() * 9),
+    favs: Math.floor(Math.random() * 10),
   };
-}
-
-/** 示例回放（前端占位数据）不算学习记录，统计时跳过。 */
-function isRealSession(session) {
-  return Boolean(session) && !session.demo;
+  localStorage.setItem(PROFILE_STATS_KEY, JSON.stringify(stats));
+  return stats;
 }
 
 function saveFriends() {
-  writeJson(FRIENDS_KEY, state.friends);
+  localStorage.setItem(FRIENDS_KEY, JSON.stringify(state.friends));
 }
 
 /* ------------------------------------------------------------------ 路由 */
@@ -323,7 +330,6 @@ async function applyRoute() {
   }
 
   state.route = name;
-  if (name !== 'learning') hideCoachTip(); // 离开教学页不再朗读旧提示
 
   // 进入页：停留 3 秒自动进场；其他页面清掉计时器
   if (name === 'cover') scheduleCoverAutoEnter();
@@ -340,17 +346,9 @@ async function applyRoute() {
   shell.classList.toggle('is-immersive', STAGE_ROUTES.has(name));
   main.classList.toggle('is-stage', STAGE_ROUTES.has(name));
   markNav(name);
-  syncPerfHud();
   closeRail();
   main.scrollTop = 0;
 
-  if (prev === 'learning' && name !== 'learning') {
-    // 离开跟练页必须停掉教学视频：跳去回放页时它原来会在后台继续播（还带声音）
-    teachVideo.pause();
-    clearTimeout(autoplayTimer);
-    autoplayTimer = 0;
-    setTeachBadge('');
-  }
   if (prev === 'learning' && name !== 'learning' && !state.recording) live.stop();
   if (name !== 'classes') stopArc(prev === 'classes');
   if (name !== 'home') stopRecAuto();
@@ -374,9 +372,9 @@ async function applyRoute() {
   if (name === 'class') await openRouteClass(param);
   if (name === 'history') await refreshSessions(false);
   if (name === 'correct') {
-    // 每次进来都从全屏剧场开始；控制条先留着，等用户真正开始播放或动了鼠标再收
+    // 每次进来都从全屏剧场开始
     setReplayMode(false);
-    showReplayControls();
+    dismissIdle();
     if (!state.sessions.length) await refreshSessions(true);
     if (param) await loadSession(param);
     else if (state.currentSessionId) await loadSession(state.currentSessionId);
@@ -443,38 +441,9 @@ function initRail() {
       const item = head.closest('.rail-item');
       const open = item.classList.toggle('is-open');
       head.setAttribute('aria-expanded', String(open));
-      slideRailBody(item, open);
     });
   });
   $$('.rail-item').forEach((item) => item.classList.add('is-open'));
-}
-
-/* 折叠体常驻 flex，靠 max-height 过渡开合：展开时先量出真实高度，
-   动画结束再把高度交还给 CSS，这样列表之后变长也不会被截断 */
-function slideRailBody(item, open) {
-  const body = item.querySelector('.rail-item__body');
-  if (!body) return;
-  clearTimeout(body._railTimer);
-  body.style.overflow = 'hidden';
-  if (open) {
-    body.style.maxHeight = `${body.scrollHeight}px`;
-    const settle = () => {
-      if (!item.classList.contains('is-open')) return;
-      body.style.maxHeight = '';
-      body.style.overflow = '';
-    };
-    body.addEventListener('transitionend', function onEnd(event) {
-      if (event.target !== body || event.propertyName !== 'max-height') return;
-      body.removeEventListener('transitionend', onEnd);
-      settle();
-    });
-    // 兜底：过渡被中断或系统关闭动效时同样要解绑高度
-    body._railTimer = setTimeout(settle, 320);
-  } else {
-    body.style.maxHeight = `${body.scrollHeight}px`;
-    void body.offsetHeight;
-    body.style.maxHeight = '0px';
-  }
 }
 
 /* ------------------------------------------------------------------ 视频库 */
@@ -510,33 +479,6 @@ function probeDuration(src) {
     probe.addEventListener('loadedmetadata', () => done(Number(probe.duration) || 0), { once: true });
     probe.addEventListener('error', () => done(0), { once: true });
     setTimeout(() => done(0), 8000);
-    probe.src = src;
-  });
-}
-
-/** 读取视频真实分辨率（封面缩略图可能被裁切，不能代表原始比例） */
-const videoSizeCache = new Map();
-
-function probeVideoSize(src) {
-  return new Promise((resolve) => {
-    const probe = document.createElement('video');
-    probe.preload = 'metadata';
-    probe.muted = true;
-    let settled = false;
-    const done = (width, height) => {
-      if (settled) return;
-      settled = true;
-      probe.removeAttribute('src');
-      probe.load();
-      resolve({ width: Number(width) || 0, height: Number(height) || 0 });
-    };
-    probe.addEventListener(
-      'loadedmetadata',
-      () => done(probe.videoWidth, probe.videoHeight),
-      { once: true }
-    );
-    probe.addEventListener('error', () => done(0, 0), { once: true });
-    setTimeout(() => done(0, 0), 8000);
     probe.src = src;
   });
 }
@@ -675,24 +617,15 @@ function renderCategories() {
 
 async function loadLibrary({ silent = false } = {}) {
   let remote = [];
-  let libraryLoaded = false;
   try {
     const { items } = await api.listVideos();
     remote = items || [];
-    libraryLoaded = true;
+    $('library-status').textContent = `已载入 ${state.localCourses.length} 个内置课程 · 视频库 ${remote.length} 个上传视频`;
   } catch (error) {
     $('library-status').textContent = `离线预览模式：后端未连接（${error.message}），内置课程仍可使用`;
     $('history-list').innerHTML = '<p class="empty-hint">后端未连接，无法读取练习记录</p>';
   }
-  // 完整远端列表：内置课程关联（backendId）时从这里取后端数据源
-  state.remoteVideos = remote;
-  // 视频库里隐藏已被内置课程关联的同内容视频，避免出现两份
-  const linked = new Set(state.localCourses.map((course) => course.backendId).filter(Boolean));
-  const shown = remote.filter((video) => !linked.has(video.id));
-  state.videos = [...state.localCourses, ...shown];
-  if (libraryLoaded) {
-    $('library-status').textContent = `已载入 ${state.localCourses.length} 个内置课程 · 视频库 ${shown.length} 个上传视频`;
-  }
+  state.videos = [...state.localCourses, ...remote];
   renderHome();
   renderClassAlbums();
   renderRail();
@@ -837,100 +770,15 @@ function layoutStack(cards, centerIndex, step = 0, levels = REC_LEVELS) {
   });
 }
 
-/* 首页推荐用的是和课程大厅同一套「3D coverflow」：卡片按档位做透视旋转与纵深位移，
-   拖拽时 1:1 跟手，松手按速度吸附。回放页的胶片条仍走 layoutStack（2D 堆叠）。 */
-
-let recPos = 0;      // 连续位置：拖拽时是小数，吸附后回到整数
-let recVel = 0;      // 拖拽速度采样（档/毫秒），用来决定松手后要不要多走一张
-let recDrag = null;
-let recLastMove = 0;
-
-/** 卡片实测尺寸优先，卡片还没渲染时退回 CSS 里那套比例。 */
-function recMetrics() {
-  const stage = $('home-carousel-track');
-  const card = recCards[0];
-  const wide = stage?.clientWidth || 960;
-  const tall = stage?.clientHeight || 300;
-  const cardW = card?.offsetWidth || Math.min(Math.max(wide * 0.23, 196), 292);
-  const cardH = card?.offsetHeight || cardW * 0.6151;
-  const narrow = wide < 620;
-  return {
-    wide,
-    tall,
-    cardW,
-    cardH,
-    narrow,
-    spacing: cardW * (narrow ? 0.66 : 0.76),
-    cx: wide * 0.5,
-    cy: tall * 0.5,
-    drop: cardH * 0.12,
-    depth: cardW * 0.4,
-  };
-}
-
-/** 档位 → 横向偏移：外侧一档半以后开始压缩，卡片不会一路顶到舞台边上。 */
-function recSpread(d) {
-  const abs = Math.min(Math.abs(d), 2.6);
-  const eased = Math.min(abs, 1.6) + Math.max(0, abs - 1.6) * 0.55;
-  return Math.sign(d) * eased;
-}
-
-function updateRec() {
-  const total = recCards.length;
-  if (!total) return;
-  const m = recMetrics();
-  recCards.forEach((card, index) => {
-    const d = arcWrap(index - recPos, total);
-    const abs = Math.abs(d);
-    // 绕到背后那几张完全透明，这时直接关掉过渡，瞬移回另一侧不会被看见
-    const hidden = abs > 2.7;
-    card.style.transition = hidden ? 'none' : '';
-    card.style.setProperty('--tx', `${(recSpread(d) * m.spacing).toFixed(2)}px`);
-    card.style.setProperty('--ty', `${(Math.pow(Math.min(abs, 3) / 3, 1.6) * m.drop).toFixed(2)}px`);
-    card.style.setProperty('--tz', `${(-abs * m.depth).toFixed(2)}px`);
-    card.style.setProperty('--ry', `${Math.max(-48, Math.min(48, d * 17)).toFixed(2)}deg`);
-    card.style.setProperty('--rz', `${Math.max(-7, Math.min(7, d * 2.2)).toFixed(2)}deg`);
-    card.style.setProperty('--s', Math.max(0.5, 1 / (1 + abs * 0.14)).toFixed(3));
-    card.style.setProperty(
-      '--o',
-      Math.max(0, Math.min(1, 1 - Math.max(0, abs - 1) * 0.28 - Math.max(0, abs - 2) * 1.6)).toFixed(3)
-    );
-    card.style.zIndex = String(80 - Math.round(abs * 10));
-    card.classList.toggle('is-center', abs < 0.5);
-    card.classList.toggle('is-offstage', hidden);
-    card.tabIndex = abs < 0.5 ? 0 : -1;
-  });
-  recIndex = ((Math.round(recPos) % total) + total) % total;
-}
-
-/** 旧名字保留：渲染时和别处都还在调它 */
-function layoutRec() {
-  updateRec();
+function layoutRec(step = 0) {
+  layoutStack(recCards, recIndex, step);
 }
 
 function moveRec(step) {
   const total = recCards.length;
   if (total < 2) return;
-  recPos = Math.round(recPos) + step;
-  updateRec();
-  return recPos;
-}
-
-/** 松手吸附：把连续位置收成整数，顺手吃掉一点惯性。 */
-function snapRec(velocity = 0) {
-  if (!recCards.length) return;
-  const glide = Math.max(-0.5, Math.min(0.5, velocity));
-  recPos = Math.round(recPos + glide);
-  updateRec();
-  startRecAuto();
-}
-
-/** 点到哪张就把哪张转到中间。 */
-function focusRec(index) {
-  const total = recCards.length;
-  if (!total) return;
-  recPos += arcWrap(index - recPos, total);
-  updateRec();
+  recIndex = (recIndex + step + total) % total;
+  layoutRec(step);
 }
 
 function renderHome() {
@@ -938,13 +786,11 @@ function renderHome() {
   track.innerHTML = '';
   recCards = [];
   recIndex = 0;
-  recPos = 0;
-  recVel = 0;
   // 首页只排布非 using_total 系列的素材（内置风格课程 + 后台上传视频）
   const videos = state.videos.filter((video) => !video.master).slice(0, 12);
 
   $('home-sub').textContent = videos.length
-    ? `${videos.length} 个课程可选，左右拖拽或滚轮换一张，点中间的卡片开始跟练`
+    ? `${videos.length} 个课程可选，选中即可开始跟练`
     : '从教学视频库开始今天的练习';
 
   if (!videos.length) {
@@ -988,9 +834,10 @@ function renderHome() {
     recCards.push(card);
     card.addEventListener('click', () => {
       if (Date.now() - recDragMovedAt < 320) return; // 拖拽松手后的误触
-      if (Math.abs(arcWrap(position - recPos, recCards.length)) >= 0.5) {
+      if (position !== recIndex) {
         // 点两侧的卡：先把它转到中间，再点一次才进课程
-        focusRec(position);
+        recIndex = position;
+        layoutRec();
         return;
       }
       openCourse(video.id);
@@ -1007,18 +854,13 @@ function renderHome() {
 const DEFAULT_CLASSES_BG =
   'https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt=bright%20minimal%20dance%20studio%20interior%20with%20wooden%20floor%20and%20large%20mirrors%2C%20soft%20daylight%2C%20empty%20room%2C%20architectural%20photography&image_size=landscape_16_9';
 
-function arcTotal() {
-  return state.localCourses.length || 0;
-}
-
-/** 把「第几张 - 当前位置」折算到最近的那一圈，返回值落在 [-total/2, total/2]。 */
-function arcWrap(offset, total) {
-  if (!total) return 0;
-  const half = total / 2;
-  let d = offset;
-  while (d < -half) d += total;
-  while (d > half) d -= total;
-  return d;
+function arcOffset(index) {
+  const total = state.localCourses.length;
+  const half = Math.floor(total / 2);
+  let offset = index - state.arcIndex;
+  while (offset < -half) offset += total;
+  while (offset > half) offset -= total;
+  return offset;
 }
 
 function renderArc() {
@@ -1044,9 +886,11 @@ function renderArc() {
     `;
     card.addEventListener('click', () => {
       if (Date.now() - arcDragMovedAt < 320) return; // 拖拽松手后的误触
-      const d = arcWrap(index - state.arcPos, arcTotal());
-      if (Math.abs(d) < 0.5) openCourse(video.id);
-      else focusArc(index);
+      if (arcOffset(index) === 0) openCourse(video.id);
+      else {
+        state.arcIndex = index;
+        updateArc();
+      }
     });
     stage.appendChild(card);
 
@@ -1054,25 +898,25 @@ function renderArc() {
     dot.type = 'button';
     dot.className = 'arc__dot';
     dot.setAttribute('aria-label', `切换到 ${video.title}`);
-    dot.addEventListener('click', () => focusArc(index));
+    dot.addEventListener('click', () => {
+      state.arcIndex = index;
+      updateArc();
+    });
     dots.appendChild(dot);
   });
   updateArc(true); // 首次排布不要过渡：否则卡片会从舞台左上角飞出来
 }
 
-const ARC_INTERVAL_MS = 4600; // 自动轮播间隔
-const ARC_MAX_VISIBLE = 2.7; // 超过这个档位就淡出，卡片不会飞出舞台
+const ARC_STEP = 17; // 相邻两档之间的角度（度）
+const ARC_MAX = 3; // 最多看到中心两侧各 3 档（共 7 张）
 let arcDragMovedAt = 0;
 let arcRelayoutTimer = 0;
-let arcTilt = 0; // 指针在舞台上的横向偏移（-1~1），用来做一点点视差
-let arcTiltFrame = 0;
 
 /**
- * 3D 轮播的几何。
- *
- * 卡片沿一条水平的弧线排开：中间那张最大、正对镜头，两侧依次后退（translateZ）、
- * 转向（rotateY）并下沉一点（y 随档位增长），形成一个浅碗状的 coverflow。
- * state.arcPos 是连续值——拖拽时卡片跟着手指走，松手再吸附到最近的整数档。
+ * 扇形几何：圆心落在舞台右侧之外，卡片沿左侧圆弧一张张排开。
+ * θ = 档位 × 每档角度；卡片中心 = 圆心 + R·(-cosθ, -sinθ)，
+ * 越靠外（|θ| 越大）卡片越小、透明度越低——和设计稿 1440×1024 里的坐标一致：
+ * 圆心大约在画面右侧再往外 0.3 个画面宽处，半径 ≈ 0.55 个画面高。
  */
 function arcMetrics() {
   const stage = $('arc-stage');
@@ -1080,28 +924,24 @@ function arcMetrics() {
   const wide = stage.clientWidth || 760;
   const tall = stage.clientHeight || 420;
   const narrow = wide < 620;
-  // 主卡高度按舞台高取，宽高比 301:169（和原来那张中心卡一致，只是略放大一点）
-  const cardH = Math.round(Math.min(Math.max(tall * (narrow ? 0.24 : 0.28), narrow ? 96 : 132), narrow ? 168 : 236));
+  const step = narrow ? 14 : ARC_STEP;
+  // 主卡高度按舞台高取，宽高比 301:169（设计稿里那张最大的卡）
+  const cardH = Math.round(Math.min(Math.max(tall * (narrow ? 0.17 : 0.2), narrow ? 88 : 112), narrow ? 132 : 188));
   const cardW = Math.round(cardH * (301 / 169));
-  // 档间距：小于卡片宽度，让两侧的卡片彼此压着一点，层次更明显
-  const spacing = Math.round(cardW * (narrow ? 0.5 : 0.54));
-  // 主卡中心略偏右：左侧留给大标题
-  const cx = Math.round(wide * (narrow ? 0.5 : 0.54));
-  const cy = Math.round(tall * 0.5);
-  const drop = Math.round(cardH * 0.14); // 越往两侧越往下沉，弧线才成立
-  const depth = Math.round(cardW * 0.42); // 每一档往镜头后面退多少
-  return { wide, tall, cardW, cardH, spacing, cx, cy, drop, depth };
+  // 半径同时受高和宽约束：先用「最外侧那张卡刚好不出上下边」反解一个上限，
+  // 再和宽、高的经验值取小——这样视口怎么变，扇形都不会被舞台边缘切掉。
+  const maxRad = (ARC_MAX * step * Math.PI) / 180;
+  const fitR = (tall / 2 - cardH * 0.62) / Math.sin(maxRad);
+  const radius = Math.round(Math.max(170, Math.min(tall * 0.56, wide * 0.9, fitR)));
+  // 圆心：让中心卡停在舞台宽度 66% 的位置（扇形整体贴右，左侧留给标题）
+  const cx = Math.round(wide * 0.66 + radius);
+  const cy = Math.round(tall * 0.52);
+  return { wide, tall, step, cardW, cardH, radius, cx, cy };
 }
 
-function arcScale(d) {
-  return Math.max(0.46, 1 / (1 + Math.abs(d) * 0.2));
-}
-
-/** 档位 → 横向偏移：外侧一档半以后开始压缩，卡片不会一路顶到舞台边上。 */
-function arcSpread(d) {
-  const abs = Math.min(Math.abs(d), ARC_MAX_VISIBLE);
-  const eased = Math.min(abs, 1.6) + Math.max(0, abs - 1.6) * 0.5;
-  return Math.sign(d) * eased;
+function arcScale(deg) {
+  // 角度越大越小；17° ≈ 0.71、34° ≈ 0.55、51° ≈ 0.45
+  return 1 / (1 + Math.abs(deg) / 42);
 }
 
 function updateArc(fresh) {
@@ -1113,48 +953,37 @@ function updateArc(fresh) {
   stage.style.setProperty('--arc-w', `${metrics.cardW}px`);
   stage.style.setProperty('--arc-h', `${metrics.cardH}px`);
 
-  const total = arcTotal();
-  const cx = metrics.cx + arcTilt * metrics.wide * 0.016;
-  let activeIndex = 0;
-  let nearest = Infinity;
-
   $$('#arc-stage .arc-card').forEach((card) => {
     const index = Number(card.dataset.index);
-    const d = arcWrap(index - state.arcPos, total);
-    const abs = Math.abs(d);
-    const clamped = Math.max(-ARC_MAX_VISIBLE, Math.min(ARC_MAX_VISIBLE, d));
-    const x = cx + arcSpread(d) * metrics.spacing;
-    // 档位越远越往下沉一点点，形成一条浅浅的弧
-    const y = metrics.cy + Math.pow(Math.min(abs, 3) / 3, 1.7) * metrics.drop;
-    const z = -abs * metrics.depth;
-    const ry = Math.max(-58, Math.min(58, clamped * 21));
-    const rz = Math.max(-8, Math.min(8, clamped * 2.4));
+    const offset = arcOffset(index);
+    const abs = Math.abs(offset);
+    const deg = offset * metrics.step;
+    const theta = (deg * Math.PI) / 180;
+    const scale = arcScale(deg);
+    // 圆心在右侧，卡片在圆心左边 → x = cx - R·cosθ；θ 为正时在圆心上方 → y = cy - R·sinθ
+    const x = metrics.cx - metrics.radius * Math.cos(theta);
+    const y = metrics.cy - metrics.radius * Math.sin(theta);
 
     card.style.setProperty('--tx', `${Math.round(x - metrics.cardW / 2)}px`);
     card.style.setProperty('--ty', `${Math.round(y - metrics.cardH / 2)}px`);
-    card.style.setProperty('--tz', `${Math.round(z)}px`);
-    card.style.setProperty('--ry', `${ry.toFixed(1)}deg`);
-    card.style.setProperty('--rz', `${rz.toFixed(1)}deg`);
-    card.style.setProperty('--s', arcScale(d).toFixed(3));
-    // 1.6 档以内保持全亮，再往外线性淡出（舞台边上的卡片直接消失，不露切口）
-    card.style.opacity = String(Math.max(0, Math.min(1, 1 - Math.max(0, abs - 1.6) * 1.2)));
-    card.style.pointerEvents = abs > ARC_MAX_VISIBLE ? 'none' : 'auto';
-    card.style.zIndex = String(80 - Math.round(abs * 12));
-    card.classList.toggle('is-active', abs < 0.5);
-    card.classList.toggle('is-near', abs < 1.8);
-    if (abs < nearest) {
-      nearest = abs;
-      activeIndex = index;
-    }
+    card.style.setProperty('--rot', `${Math.round(deg)}deg`);
+    card.style.setProperty('--s', scale.toFixed(3));
+    card.style.zIndex = String(60 - abs);
+    card.style.opacity = abs > ARC_MAX ? '0' : '1';
+    card.style.pointerEvents = abs > ARC_MAX ? 'none' : 'auto';
+    card.classList.toggle('is-active', offset === 0);
   });
-
-  if (total) state.arcIndex = ((activeIndex % total) + total) % total;
 
   $$('#arc-dots .arc__dot').forEach((dot, index) => {
     dot.classList.toggle('is-active', index === state.arcIndex);
   });
+  // 舞台背景与中心卡同一张图，跟着轮播一起换
+  const activeCourse = state.localCourses[state.arcIndex];
+  if (activeCourse && state.category === 'all') {
+    setClassesBackdrop(coverOf(activeCourse) || DEFAULT_CLASSES_BG);
+  }
   if ($('arc-counter')) {
-    $('arc-counter').textContent = `${String(state.arcIndex + 1).padStart(2, '0')} / ${String(total || 0).padStart(2, '0')}`;
+    $('arc-counter').textContent = `${String(state.arcIndex + 1).padStart(2, '0')} / ${String(state.localCourses.length).padStart(2, '0')}`;
   }
   if (fresh) {
     void stage.offsetWidth; // 强制回流，让落位先生效
@@ -1162,28 +991,10 @@ function updateArc(fresh) {
   }
 }
 
-/** 切到某一档（例如点了侧边的卡片或圆点），沿最近的方向转过去。 */
-function focusArc(index) {
-  const total = arcTotal();
-  if (!total) return;
-  const turns = Math.round((state.arcPos - index) / total);
-  state.arcPos = index + turns * total;
-  updateArc();
-  startArc();
-}
-
-/** 松手吸附：把连续位置收成整数，顺手吃掉一点惯性。 */
-function snapArc(velocity = 0) {
-  if (!arcTotal()) return;
-  const glide = Math.max(-0.5, Math.min(0.5, velocity));
-  state.arcPos = Math.round(state.arcPos + glide);
-  updateArc();
-  startArc();
-}
-
 function moveArc(direction) {
-  if (!arcTotal()) return;
-  state.arcPos = Math.round(state.arcPos) + direction;
+  const total = state.localCourses.length;
+  if (!total) return;
+  state.arcIndex = (state.arcIndex + direction + total) % total;
   updateArc();
   startArc();
 }
@@ -1192,10 +1003,9 @@ function startArc() {
   stopArc();
   state.arcTimer = setInterval(() => {
     if (state.route !== 'classes' || state.category !== 'all') return;
-    if (!arcTotal()) return;
-    state.arcPos = Math.round(state.arcPos) + 1;
+    state.arcIndex = (state.arcIndex + 1) % state.localCourses.length;
     updateArc();
-  }, ARC_INTERVAL_MS);
+  }, 4600);
 }
 
 function stopArc(clear = false) {
@@ -1203,27 +1013,32 @@ function stopArc(clear = false) {
     clearInterval(state.arcTimer);
     state.arcTimer = 0;
   }
-  if (clear) {
-    state.arcIndex = 0;
-    state.arcPos = 0;
-  }
+  if (clear) state.arcIndex = 0;
 }
 
-/** 指针在舞台上左右移动时给整个轮播一点视差，松开又回到原位。 */
-function setArcTilt(next) {
-  arcTilt = Math.max(-1, Math.min(1, next));
-  if (arcTiltFrame) return;
-  arcTiltFrame = window.requestAnimationFrame(() => {
-    arcTiltFrame = 0;
-    updateArc();
-  });
+let classesBgLayer = 0;
+
+/**
+ * 课程页舞台背景：两张 <img> 轮换，切换时交叉淡入（避免直接换 src 闪白）。
+ * 舞台比原图更方，靠 object-fit: cover 等比铺满——不拉伸、不露边。
+ */
+function setClassesBackdrop(src) {
+  if (!src) return;
+  const layers = [$('classes-bg'), $('classes-bg-alt')].filter(Boolean);
+  if (layers.length < 2) return;
+  const front = layers[classesBgLayer];
+  const back = layers[classesBgLayer ^ 1];
+  if (front.classList.contains('is-on') && front.getAttribute('src') === src) return;
+  back.src = src;
+  back.classList.add('is-on');
+  front.classList.remove('is-on');
+  classesBgLayer ^= 1;
 }
 
 function applyCategoryBackdrop(category) {
-  const bg = $('classes-bg');
+  // 精选（all）时背景跟着扇形轮播走，由 updateArc 负责；其余分类用分类封面
   const asset = CATEGORY_BACKDROP[category];
-  bg.src = asset ? assetUrl(asset.cover) : DEFAULT_CLASSES_BG;
-  bg.classList.toggle('is-cover-bg', !!asset);
+  if (asset) setClassesBackdrop(assetUrl(asset.cover));
 }
 
 function renderClassAlbums() {
@@ -1239,7 +1054,7 @@ function renderClassAlbums() {
     renderArc();
     startArc();
     $('classes-title').textContent = '本周精选 7 节课程';
-    $('classes-sub').textContent = '3D 轮播每 4.6 秒自动切换；左右拖拽、滚轮或方向键都能换一张，点中间的卡片查看详情。';
+    $('classes-sub').textContent = '扇形轮播每 4.6 秒自动切换；上下拖拽或点两侧卡片可换一张，点中间的卡片查看详情。';
   } else {
     stopArc();
     const list = $('class-albums');
@@ -1302,39 +1117,6 @@ async function openRouteClass(videoId) {
 }
 
 async function selectVideo(meta) {
-  // 内置课程已导入后端（backendId）：改用后端视频流——骨架、掩码与教学画面
-  // 时间轴一致，骨骼对比、人物阴影、重合度全部可用。
-  // 不能只依赖预加载列表：打开课程可能早于 loadLibrary 完成，此时要主动查询，
-  // 否则会退回本地未转码素材（部分编码在浏览器里表现为黑屏）。
-  if (meta.local && meta.backendId) {
-    let remote = (state.remoteVideos || []).find(
-      (video) => video.id === meta.backendId && video.pose_status === 'ready'
-    );
-    if (!remote) {
-      try {
-        const fresh = await api.getVideo(meta.backendId);
-        if (fresh?.pose_status === 'ready') {
-          remote = fresh;
-          state.remoteVideos = [
-            fresh,
-            ...(state.remoteVideos || []).filter((video) => video.id !== fresh.id),
-          ];
-        }
-      } catch {
-        // 后端不可用：回退原来的本地静态播放
-      }
-    }
-    if (remote) {
-      meta = {
-        ...remote,
-        title: meta.title,
-        desc: meta.desc,
-        cover: meta.cover,
-        master: meta.master,
-        builtin: true,
-      };
-    }
-  }
   state.video = meta;
   state.segments = meta.segments || [];
   state.current = 0;
@@ -1349,8 +1131,6 @@ async function selectVideo(meta) {
   teachVideo.playbackRate = state.speed;
 
   $('stage-title').textContent = meta.title;
-  hideCoachTip(); // 换课程后旧提示不再适用
-  regionTipAt.clear();
   setTeachBadge(meta.local ? '本地素材 · 无骨架数据' : '骨架等待中');
   renderFilmstrip();
   renderDetail();
@@ -1377,50 +1157,6 @@ async function selectVideo(meta) {
   }
 }
 
-function setDetailCoverRatio(ratio) {
-  const cover = $('detail-cover');
-  if (!cover) return;
-  if (ratio > 0.2 && ratio < 5) {
-    cover.style.setProperty('--media-ratio', ratio.toFixed(4));
-    // 竖屏用高度撑满，横屏用宽度撑满，避免任何方向被拉伸
-    cover.classList.toggle('is-portrait', ratio < 0.85);
-    cover.classList.toggle('is-landscape', ratio >= 0.85);
-  } else {
-    cover.style.removeProperty('--media-ratio');
-    cover.classList.remove('is-portrait', 'is-landscape');
-  }
-}
-
-function syncDetailRatio() {
-  const image = $('detail-cover-img');
-  if (!image) return;
-  const apply = () => {
-    const ratio = image.naturalWidth && image.naturalHeight ? image.naturalWidth / image.naturalHeight : 0;
-    setDetailCoverRatio(ratio);
-  };
-  if (image.complete && image.naturalWidth) apply();
-  else image.addEventListener('load', apply, { once: true });
-}
-
-function syncDetailVideoRatio(meta) {
-  if (!meta) return;
-  const src = meta.local
-    ? state.segments[0]?.src || meta.video || ''
-    : api.streamUrl(meta.id);
-  if (!src) return;
-  const cached = videoSizeCache.get(meta.id);
-  if (cached) {
-    setDetailCoverRatio(cached.width / cached.height);
-    return;
-  }
-  probeVideoSize(src).then(({ width, height }) => {
-    if (!width || !height) return;
-    videoSizeCache.set(meta.id, { width, height });
-    if (state.video?.id !== meta.id) return;
-    setDetailCoverRatio(width / height);
-  });
-}
-
 function renderDetail() {
   const meta = state.video;
   if (!meta) {
@@ -1441,8 +1177,6 @@ function renderDetail() {
   $('detail-cover').style.background = cover
     ? '#dfe8dc'
     : 'linear-gradient(150deg, #1db56b, #0c6b39)';
-  syncDetailRatio();
-  syncDetailVideoRatio(meta);
 
   $('detail-title').textContent = meta.title;
   $('detail-meta').textContent = `${formatTime(meta.duration)} · ${state.segments.length} 个片段`;
@@ -1487,10 +1221,6 @@ function renderDetail() {
     .filter(Boolean)
     .map((text) => `<li>${escapeHtml(text)}</li>`)
     .join('');
-
-  // 只有后端上传的素材能删：内置课程（local / builtin）挂的是随包素材，不能删
-  const manage = $('detail-manage');
-  if (manage) manage.hidden = Boolean(meta.local || meta.builtin);
 }
 
 /* ------------------------------------------------------------------ 片段轮播 */
@@ -1556,14 +1286,11 @@ function updateSegProgress() {
   const dot = $('teach-progress-dot');
   const progress = $('teach-progress');
   const label = $('seg-time');
-  // 同时更新画面最下沿那条 2px 进度线（控制条收起时也能看到进度）
-  const media = document.querySelector('#view-learn .stage__media');
 
   if (!segment) {
     fill.style.width = '0%';
     dot.style.left = '0%';
     label.textContent = '-- / --';
-    media?.style.setProperty('--seg-progress', '0');
     return;
   }
   const start = segment.start || 0;
@@ -1574,7 +1301,6 @@ function updateSegProgress() {
   const percent = Math.min(100, Math.max(0, ratio * 100));
   fill.style.width = `${percent}%`;
   dot.style.left = `${percent}%`;
-  media?.style.setProperty('--seg-progress', (percent / 100).toFixed(4));
   progress.setAttribute('aria-valuenow', String(Math.round(percent)));
   label.textContent = `${formatTime(t - start)} / ${formatTime(span)}`;
   updateTeachPlayButton();
@@ -1603,17 +1329,13 @@ function seekFromPointer(event) {
 let segmentPlayToken = 0;
 let segmentTransition = false;
 let segmentEndLocked = false;
-let autoplayTimer = 0; // 自动连播的延迟跳段计时器
 
 async function playSegment(index) {
   const segment = state.segments[index];
   if (!segment) return;
-  clearTimeout(autoplayTimer); // 手动切段时取消待执行的自动跳转
-  autoplayTimer = 0;
   const token = ++segmentPlayToken;
   segmentTransition = true;
   state.current = index;
-  setTeachBadge('');
   highlightFilm();
   updateSegIndicator();
   teachVideo.playbackRate = state.speed || 1;
@@ -1636,7 +1358,6 @@ async function playSegment(index) {
     teachVideo.currentTime = segment.start || 0;
     updateSegProgress();
     await teachVideo.play().catch(() => showDock());
-    if (token === segmentPlayToken) announceSegment(index);
   } catch (error) {
     if (token === segmentPlayToken) {
       console.warn('segment playback:', error.message);
@@ -1661,48 +1382,15 @@ function handleSegmentEnd(fromEnded = false) {
   teachVideo.pause();
   updateSegProgress();
   if (state.recording) {
-    stopRecording();
+    live.sendRecordStop();
     return;
   }
-  if (!state.segments.length) return;
-
-  // 保持控制条可见，避免自动连播时用户没法调整
-  showDock();
-  clearTimeout(dockHideTimer);
-
-  const isLast = state.current >= state.segments.length - 1;
-  const autoplay = state.settings.autoplay !== false;
-
-  if (autoplay && !isLast) {
-    const next = state.current + 1;
-    setTeachBadge(`本段结束 · 即将自动播放第 ${next + 1} 段`);
-    speakCoachTip('这一段完成，自动进入下一段');
-    clearTimeout(autoplayTimer);
-    autoplayTimer = window.setTimeout(() => {
-      autoplayTimer = 0;
-      // 期间可能已经手动切段/开始录制/离开页面，这里再确认一次
-      if (state.route !== 'learning' || state.recording || state.current !== next - 1) return;
-      playSegment(next);
-    }, 900);
-    return;
+  if (state.segments.length) {
+    const next = (state.current + 1) % state.segments.length;
+    setTimeout(() => {
+      if (segmentEndLocked) playSegment(next);
+    }, 60);
   }
-
-  if (autoplay && isLast) {
-    setTeachBadge('全部片段已完成');
-    speakCoachTip('全部片段都跳完了，休息一下');
-    return;
-  }
-
-  setTeachBadge('本段结束 · 手动切下一段');
-  speakCoachTip('这一段完成，选下一段继续');
-}
-
-/** 切到某一段时播报一次；顺便重置「轮廓贴合」的夸奖状态 */
-function announceSegment(index) {
-  overlapPraised = false;
-  const total = state.segments.length;
-  const prefix = total > 1 ? `第 ${index + 1} 段，共 ${total} 段` : '开始跟练';
-  speakCoachTip(`${prefix}，跟好老师的节奏`);
 }
 
 /* ------------------------------------------------------------- 骨架与掩码 */
@@ -1757,9 +1445,7 @@ async function watchPoseUntilReady(videoId) {
 }
 
 async function ensureTeachPoseLoaded() {
-  if (!state.video || state.video.local) return;
-  if (String(state.video.id || '').startsWith('local-')) return;
-  if (state.teachFrames.length) return;
+  if (!state.video || state.video.local || state.teachFrames.length) return;
   try {
     const meta = await api.getVideo(state.video.id);
     state.video = meta;
@@ -1771,9 +1457,6 @@ async function ensureTeachPoseLoaded() {
 }
 
 async function getTeachFramesFor(videoId) {
-  // 内置课程的 id 是 local-xxx，后端不认识它：以前会真的发出 /api/videos/local-xxx/pose
-  // 拿到 400/404，控制台一片红。它们的骨架要走对应的 backendId，没有就是没有。
-  if (!videoId || String(videoId).startsWith('local-')) return [];
   if (state.teachCache.has(videoId)) return state.teachCache.get(videoId);
   const pose = await api.getPose(videoId);
   const frames = pose.frames || [];
@@ -1920,39 +1603,13 @@ function renderFavorite() {
   replayButton.setAttribute('aria-pressed', String(isFavSession));
 }
 
-/* -------------------------------------------------------------- 性能埋点 */
-// 计数器与面板刷新在 js/core/perf-hud.js；这里只声明「什么时候算可见」
-configurePerfHud({ visible: () => state.settings.showPerf && STAGE_ROUTES.has(state.route) });
-
-
 /* ------------------------------------------------------------------ 实时跟练 */
 
 const live = new LivePoseStream({
   video: cameraVideo,
-  onPose: ({ pose, mask, serverMs, rtt, stages, dropped, stale, heldMs, holdMs, encodeMs, frameAgeMs, cameraMs }) => {
-    perf.live += 1;
-    perf.dropped += dropped;
-    perf.serverMs = serverMs;
-    perf.stages = stages;
-    perf.encodeMs = encodeMs || 0;
-    perf.frameAgeMs = frameAgeMs || 0;
-    perf.cameraMs = cameraMs || 0;
-    // 关系：最新一帧骨架先过后端锁定，到这里再过一道前端瞬移拦截。
-    const accepted = guardLivePose(pose ?? null, Boolean(stale) && Boolean(pose));
-    if (pose && accepted === null) {
-      // 判为漂移帧：保留上一帧画面，掩码也一起留着（新掩码对应对不上的那个人）
-      state.livePoseAt = performance.now();
-      return;
-    }
-    state.livePoseRaw = pose;
-    state.livePoseAt = performance.now();
+  onPose: ({ pose, mask, serverMs, rtt }) => {
+    state.livePose = pose;
     state.liveMask = mask ?? null;
-    state.liveMaskAt = mask ? performance.now() : 0;
-    state.liveStale = Boolean(stale) && Boolean(pose);
-    state.liveHeldMs = heldMs || 0;
-    state.liveHoldMs = holdMs || 0;
-    // 用「本地 now - 已沿用时长」反推补帧起点：绘制循环里按真实时间淡出，不受回包频率限制
-    state.liveStaleAt = state.liveStale ? performance.now() - state.liveHeldMs : 0;
     $('latency-badge').textContent = `延时 ${Math.round(rtt)}ms · 推理 ${Math.round(serverMs)}ms`;
     setConn(true, '实时链路在线');
     $('rail-state').textContent = '实时链路在线';
@@ -1960,35 +1617,19 @@ const live = new LivePoseStream({
   onStatus: (text) => {
     $('latency-badge').textContent = text;
     if (text.includes('已连接')) {
-      cancelFrozenPoseClear();
       hideCamError();
       setConn(true, '实时链路在线');
       $('rail-state').textContent = '实时链路在线';
     } else if (text.includes('断开') || text.includes('不可用')) {
       setConn(false, '实时链路中断');
       $('rail-state').textContent = '离线';
-      // 断线时摄像头画面还在播，骨架却定格在最后一帧——看起来就像"识别越来越慢"，
-      // 其实是收不到数据了。一秒内没恢复就清掉，别让人误判成性能问题。
-      scheduleFrozenPoseClear();
     } else if (text === '已停止') {
-      cancelFrozenPoseClear();
       state.livePose = null;
-      state.livePoseRaw = null;
       state.liveMask = null;
-      state.liveStale = false;
-      state.liveStaleAt = 0;
       $('latency-badge').textContent = '未开启';
       setConn(false, '未连接');
       $('rail-state').textContent = '离线';
     }
-  },
-  onError: (text) => {
-    // 姿态后端起不来（模型没下载到、onnxruntime 缺失、DirectML 初始化失败）时，
-    // 画面上一个骨架都不会出现，也没有报错——必须在这里把原因说清楚，否则用户
-    // 只会觉得"识别坏了"。toast 只活 3.6 秒，同时把连接状态也改掉。
-    toast(text, 'error');
-    setConn(false, '姿态识别不可用');
-    $('rail-state').textContent = '姿态识别不可用';
   },
   onRecordState: ({ recording, title, session }) => {
     state.recording = recording;
@@ -1997,27 +1638,15 @@ const live = new LivePoseStream({
     button.querySelector('span').textContent = recording ? '结束录制' : '开始录制';
 
     if (recording) {
-      recordStartedAt = performance.now();
-      const segment = state.segments[state.current];
-      const start = segment ? segment.start || 0 : 0;
-      const end = segmentEndOf(segment);
-      startRecordWatch(end > start ? end - start : 0);
       enterRecordingLayout();
       $('replay-status').textContent = `录制中：${title}`;
       toast('开始录制，跟随教学片段完成动作');
-      speakCoachTip('开始录制，我盯着你的动作');
     } else {
-      stopRecordWatch();
-      // 录制结束就停住教学视频：紧接着会跳到回放页，不停的话它在后台一直放声音
-      teachVideo.pause();
-      clearTimeout(autoplayTimer);
-      autoplayTimer = 0;
       exitRecordingLayout();
       if (session) {
         $('replay-status').textContent = `已保存：${session.title}`;
         state.currentSessionId = session.id;
         toast('练习已保存，正在打开回放');
-        speakCoachTip('练习已保存，一起去回放看看');
         refreshSessions(false).then(() => navigate(`#/correct/${session.id}`));
       }
     }
@@ -2029,27 +1658,6 @@ function setConn(online, text) {
   badge.classList.toggle('is-online', online);
   badge.classList.toggle('is-error', !online && text.includes('中断'));
   badge.querySelector('span').textContent = text;
-}
-
-let frozenPoseTimer = 0;
-
-/** 断线 1 秒仍未恢复，就把定格的骨架清掉（否则会被误看成"识别很慢"）。 */
-function scheduleFrozenPoseClear(delay = 1000) {
-  cancelFrozenPoseClear();
-  frozenPoseTimer = setTimeout(() => {
-    state.livePose = null;
-    state.livePoseRaw = null;
-    state.liveMask = null;
-    state.liveStale = false;
-    state.liveStaleAt = 0;
-  }, delay);
-}
-
-function cancelFrozenPoseClear() {
-  if (frozenPoseTimer) {
-    clearTimeout(frozenPoseTimer);
-    frozenPoseTimer = 0;
-  }
 }
 
 function cameraErrorMessage(error) {
@@ -2102,17 +1710,11 @@ async function ensureLive() {
 
 /* ------------------------------------------------------------- 骨架叠加绘制 */
 
-// 叠加层渲染倍率上限：高 DPI 屏上 2x 会让 canvas 面积翻 4 倍，
-// 60fps 重绘（带 shadowBlur）时主线程会被吃满，连摄像头抓帧都被拖慢。
-// 慢机器上按实测帧耗时自适应降档，肉眼几乎看不出差别。
-// 软件渲染（LOW_GPU）直接锁 1x：CPU 光栅化下每一像素都要自己算。
-let overlayDprCap = LOW_GPU ? 1 : 2;
-
 function prepareCanvas(canvas) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, overlayDprCap);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
   if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
@@ -2123,46 +1725,21 @@ function prepareCanvas(canvas) {
   return { ctx, width, height };
 }
 
-/**
- * 媒体元素真正显示出来的矩形。
- *
- * 练习页把视频切成 object-fit: cover（铺满舞台、裁掉溢出），回放页是 contain。
- * 两者对竖屏素材差得很远：竖屏铺进横屏舞台，画面的可视范围比 contain 大一倍多，
- * 骨架/阴影若按 contain 画就会缩成一团、贴不到人身上。这里直接读 CSS 算出来的
- * object-fit，保证绘制逻辑和样式表说的是同一件事。
- */
-const mediaFitCache = new WeakMap();
-function mediaFit(video) {
-  if (!video) return 'contain';
-  const now = performance.now();
-  const cached = mediaFitCache.get(video);
-  if (cached && now - cached.at < 400) return cached.mode;
-  const mode = getComputedStyle(video).objectFit === 'cover' ? 'cover' : 'contain';
-  mediaFitCache.set(video, { mode, at: now });
-  return mode;
-}
-
-function mediaRect(video, width, height) {
-  return contentRect(width, height, video.videoWidth, video.videoHeight, mediaFit(video));
-}
-
 function drawTeachOverlay() {
   if (!$('view-learning').classList.contains('is-active')) return;
   const prepared = prepareCanvas(teachOverlay);
   if (!prepared || !teachVideo.videoWidth) return;
   const { ctx, width, height } = prepared;
-  const rect = mediaRect(teachVideo, width, height);
+  const rect = fitRect(width, height, teachVideo.videoWidth, teachVideo.videoHeight);
   const frame = poseAt(state.teachFrames, teachVideo.currentTime);
 
   if (!frame?.pose) return;
 
-  // 教学人物阴影；同时留作重合度计算的基准掩码
-  let teachMaskActive = null;
   if (state.shadows && state.video) {
     const maskBitmap = getTeachMask(state.video.id, frame.i);
     if (maskBitmap) lastTeachMask = maskBitmap;
-    teachMaskActive = maskBitmap || lastTeachMask;
-    if (teachMaskActive) drawShadow(ctx, teachMaskActive, rect, '#ffb020', 0.28);
+    const activeMask = maskBitmap || lastTeachMask;
+    if (activeMask) drawShadow(ctx, activeMask, rect, '#ffb020', 0.28);
     warmTeachMasks(state.video.id, frame.i);
   }
   if (state.skeleton) {
@@ -2175,644 +1752,19 @@ function drawTeachOverlay() {
     });
   }
 
-  // 你的轮廓（绿）叠加到教学画面 + 重合百分比 + 小教练提示
-  if (state.livePose && cameraVideo.videoWidth) {
+  if (state.skeleton && state.compare && state.livePose && cameraVideo.videoWidth) {
     const liveRect = { x: 0, y: 0, w: cameraVideo.videoWidth, h: cameraVideo.videoHeight };
-    // 摄像头画面是镜像的：先翻回正向视角，再映射到教学帧
-    const flippedLive = flipX(state.livePose);
-
-    let liveRectNorm = null;
-    const teachShadowMask = state.shadows ? freshLiveMask() : null;
-    if (teachShadowMask) {
-      const shadowRect = mapShadowRect(flippedLive, liveRect, frame.pose, rect);
-      if (shadowRect) {
-        drawShadow(ctx, teachShadowMask, shadowRect, '#00e5a0', livePoseAlpha(0.3), true);
-        liveRectNorm = {
-          x: (shadowRect.x - rect.x) / rect.w,
-          y: (shadowRect.y - rect.y) / rect.h,
-          w: shadowRect.w / rect.w,
-          h: shadowRect.h / rect.h,
-        };
-      }
-    }
-    updateOverlapBadge(teachMaskActive, state.liveMask, liveRectNorm, frame.pose);
-
-    if (state.skeleton && state.compare) {
-      const mapped = mapPose(flippedLive, liveRect, frame.pose, rect);
-      if (mapped) {
-        drawPose(ctx, mapped, rect, {
-          color: '#00e5a0',
-          lineWidth: 2,
-          dashed: true,
-          alpha: livePoseAlpha(0.55),
-          jointAlpha: 0.45,
-        });
-      }
-    }
-  } else {
-    updateOverlapBadge(null, null, null);
-  }
-}
-
-/* ------------------------------------------------- 轮廓重合度（IoU） */
-
-let overlapCanvasEl = null;
-let lastOverlapCheck = 0;
-let overlapPraised = false; // 同一段只夸一次，掉回 72% 以下再重新计
-let lastOverlapPct = NaN; // 供「进度」语音指令播报
-
-/** 教学轮廓 vs 你的轮廓（映射到教学帧后）的交并比，节流更新到角标。 */
-function updateOverlapBadge(teachMask, liveMask, liveRectNorm, teachPose) {
-  const badge = $('overlap-badge');
-  if (!badge) return;
-  const now = performance.now();
-  if (now - lastOverlapCheck < 120) return;
-  lastOverlapCheck = now;
-
-  if (!teachMask || !liveMask || !liveRectNorm) {
-    badge.hidden = true; // 双方轮廓齐了才显示，避免一直挂着 "--%"
-    hideCoachTip();
-    return;
-  }
-  badge.hidden = false;
-
-  const size = 96;
-  if (!overlapCanvasEl) {
-    overlapCanvasEl = document.createElement('canvas');
-    overlapCanvasEl.width = size;
-    overlapCanvasEl.height = size;
-  }
-  const c = overlapCanvasEl.getContext('2d', { willReadFrequently: true });
-
-  // 教学掩码 alpha
-  c.clearRect(0, 0, size, size);
-  c.drawImage(teachMask, 0, 0, size, size);
-  const teachData = c.getImageData(0, 0, size, size).data;
-
-  // 你的掩码：水平翻转后放到教学帧坐标系中对应的人体区域
-  c.clearRect(0, 0, size, size);
-  const fx = 1 - liveRectNorm.x - liveRectNorm.w;
-  c.save();
-  c.translate((fx + liveRectNorm.w) * size, liveRectNorm.y * size);
-  c.scale(-1, 1);
-  c.drawImage(liveMask, 0, 0, liveRectNorm.w * size, liveRectNorm.h * size);
-  c.restore();
-  const liveData = c.getImageData(0, 0, size, size).data;
-
-  let inter = 0;
-  let union = 0;
-  for (let i = 3; i < teachData.length; i += 4) {
-    const a = teachData[i] > 128;
-    const b = liveData[i] > 128;
-    if (a || b) union += 1;
-    if (a && b) inter += 1;
-  }
-  const pct = union ? Math.round((inter / union) * 100) : 0;
-  lastOverlapPct = pct;
-  badge.textContent = `重合 ${pct}%`;
-  if (pct >= 90 && !overlapPraised) {
-    overlapPraised = true;
-    showCoachTip('轮廓几乎重合了，保持住！');
-  } else if (pct < 72) {
-    overlapPraised = false;
-  }
-  maybeCoachTip(analyzeRegions(teachData, liveData, size, teachPose));
-}
-
-/* ------------------------------------------------- 部位提示（小教练） */
-
-// 部位划分：以教学骨架关节点为中心，半径按肩宽缩放，覆盖该肢体的轮廓
-const TIP_REGIONS = [
-  { key: 'head', name: '头', joints: [0], scale: 1.0 },
-  { key: 'larm', name: '左手', joints: [13, 15], scale: 1.25 },
-  { key: 'rarm', name: '右手', joints: [14, 16], scale: 1.25 },
-  { key: 'hip', name: '腰部', joints: [23, 24], scale: 1.15 },
-  { key: 'lleg', name: '左腿', joints: [25, 27], scale: 1.25 },
-  { key: 'rleg', name: '右腿', joints: [26, 28], scale: 1.25 },
-];
-const TIP_MIN_PIXELS = 10; // 区域内像素太少不评估（掩码只有 96×96，避免噪声）
-const TIP_MIN_COVER = 0.62; // 你的轮廓覆盖率低于此值才提示
-const TIP_COOLDOWN_MS = 5000; // 同一部位提示冷却
-const PRAISE_INTERVAL_MS = 12000;
-const OFFSET_THRESHOLD = 0.16; // 质心偏移阈值（以肩宽为单位）
-const regionTipAt = new Map();
-let lastPraiseAt = 0;
-
-/**
- * 分部位统计「教学轮廓 / 你的轮廓」的覆盖与质心偏移。
- * 返回每部位的覆盖率、面积比、质心差（单位：肩宽）。
- */
-function analyzeRegions(teachData, liveData, size, teachPose) {
-  if (!teachPose) return [];
-  const vis = (p) => p && (p[3] ?? 1) > 0.3;
-  let span = 0.16;
-  if (vis(teachPose[11]) && vis(teachPose[12])) {
-    span =
-      Math.hypot(teachPose[11][0] - teachPose[12][0], teachPose[11][1] - teachPose[12][1]) ||
-      0.16;
-  }
-
-  const centers = TIP_REGIONS.map((region) => {
-    const pts = region.joints.map((j) => teachPose[j]).filter(vis);
-    if (!pts.length) return null;
-    const x = pts.reduce((sum, p) => sum + p[0], 0) / pts.length;
-    const y = pts.reduce((sum, p) => sum + p[1], 0) / pts.length;
-    const r = span * region.scale * size;
-    return { x: x * size, y: y * size, r2: r * r };
-  });
-
-  const stats = TIP_REGIONS.map(() => ({ a: 0, b: 0, i: 0, ax: 0, ay: 0, bx: 0, by: 0 }));
-
-  for (let py = 0; py < size; py += 1) {
-    for (let px = 0; px < size; px += 1) {
-      const alphaIndex = (py * size + px) * 4 + 3;
-      const inTeach = teachData[alphaIndex] > 128;
-      const inLive = liveData[alphaIndex] > 128;
-      if (!inTeach && !inLive) continue;
-
-      let best = -1;
-      let bestDist = Infinity;
-      for (let k = 0; k < centers.length; k += 1) {
-        const c = centers[k];
-        if (!c) continue;
-        const dx = px + 0.5 - c.x;
-        const dy = py + 0.5 - c.y;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < c.r2 && d2 < bestDist) {
-          bestDist = d2;
-          best = k;
-        }
-      }
-      if (best < 0) continue;
-
-      const s = stats[best];
-      if (inTeach) {
-        s.a += 1;
-        s.ax += px;
-        s.ay += py;
-      }
-      if (inLive) {
-        s.b += 1;
-        s.bx += px;
-        s.by += py;
-      }
-      if (inTeach && inLive) s.i += 1;
+    const mapped = mapPose(flipX(state.livePose), liveRect, frame.pose, rect);
+    if (mapped) {
+      drawPose(ctx, mapped, rect, {
+        color: '#00e5a0',
+        lineWidth: 2,
+        dashed: true,
+        alpha: 0.55,
+        jointAlpha: 0.45,
+      });
     }
   }
-
-  return TIP_REGIONS.map((region, k) => {
-    const s = stats[k];
-    if (!s.a || !s.b) return { region, a: s.a, b: s.b, cover: 0, dx: 0, dy: 0 };
-    return {
-      region,
-      a: s.a,
-      b: s.b,
-      cover: s.i / s.a,
-      // 质心差：+dy 表示你的部位比阴影更靠下，dx>0 表示更靠画面右侧
-      dx: (s.bx / s.b - s.ax / s.a) / (span * size),
-      dy: (s.by / s.b - s.ay / s.a) / (span * size),
-    };
-  });
-}
-
-/** 按部位 + 偏移方向生成提示文案（鼓励语气，先肯定再给动作）。 */
-function tipTextFor(entry) {
-  const { region, cover, dx, dy, a, b } = entry;
-  const name = region.name;
-  const low = dy > OFFSET_THRESHOLD;
-  const high = dy < -OFFSET_THRESHOLD;
-  const side = Math.abs(dx) > OFFSET_THRESHOLD ? (dx > 0 ? '往左' : '往右') : '';
-  const tooBig = b > a * 1.6;
-
-  if (region.key === 'head') {
-    if (low) return '头再向上抬一点，视线跟上老师就更好啦';
-    if (high) return '头稍微向下收一点，和老师的轮廓对齐';
-    if (side) return `头再${side}一点，马上就重合了`;
-    return '头的位置很贴近了，保持住';
-  }
-
-  if (region.key === 'hip') {
-    if (low) return '腰部再向上提一点，重心跟上老师';
-    if (high) return '腰稍微向下沉一点，和老师的姿势对齐';
-    if (side) return `腰再${side}带一点，轮廓就贴合了`;
-    if (tooBig) return '腰部幅度收一点，别超过阴影';
-    return '腰腹位置很稳，继续保持';
-  }
-
-  if (region.key.endsWith('leg')) {
-    if (low) return `${name}再向上抬一些，幅度跟上老师`;
-    if (high) return `${name}稍微向下收一点，注意和老师对齐`;
-    if (side) return `${name}再${side}带一点，轮廓就重合了`;
-    if (tooBig) return `${name}幅度收一点，别超出阴影`;
-    if (cover < 0.4) return `${name}再伸展开一点，跟住老师的幅度`;
-    return `${name}再向上抬高一点点就贴合了`;
-  }
-
-  // 手臂（用户反馈最容易出现"低于阴影"的部位）
-  if (low) return `${name}再向上抬一点点，就快贴合了！`;
-  if (high) return `${name}稍微向下放一点，和老师的轮廓对齐`;
-  if (side) return `${name}再${side}带一点，轮廓就越贴越近了`;
-  if (tooBig) return `${name}幅度收一点，别超出阴影`;
-  if (cover < 0.4) return `${name}再伸展开一些，跟上老师的幅度`;
-  return `${name}再向上抬高一点点就贴合了`;
-}
-
-/* 小教练的「说」全部在 js/voice/coach-voice.js（气泡、播报、音色挑选）。
-   这里只注入它需要的三件事：后端 TTS、当前语速、语音提示开关。 */
-configureCoachVoice({
-  synthesize: (text, rate) => api.synthesizeSpeech(text, rate),
-  getRate: () => state.settings?.coachRate,
-  isTipsEnabled: () => state.settings.voiceTips,
-});
-
-/* ---------------------------------------------------------- 语音指令（本地） */
-
-let voiceSocket = null;
-let voiceRetryTimer = 0;
-let voiceStatus = 'off';
-let voiceToastShown = false;
-
-function syncVoiceButton() {
-  const button = $('voice-btn');
-  if (!button) return;
-  const enabled = state.settings.voiceCommands !== false;
-  button.setAttribute('aria-pressed', String(enabled));
-  button.classList.toggle('is-live', enabled && voiceStatus === 'listening');
-  button.title = enabled
-    ? voiceStatus === 'listening'
-      ? '语音助手：监听中，说「小教练」+ 指令'
-      : `语音助手：${voiceStatus}`
-    : '语音助手已关闭';
-}
-
-function connectVoice() {
-  if (!state.settings.voiceCommands) return;
-  if (voiceSocket && (voiceSocket.readyState === WebSocket.OPEN || voiceSocket.readyState === WebSocket.CONNECTING)) {
-    if (voiceSocket.readyState === WebSocket.OPEN) sendVoiceControl(true);
-    return;
-  }
-  clearTimeout(voiceRetryTimer);
-  const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-  const socket = new WebSocket(`${protocol}://${location.host}/ws/voice`);
-  voiceSocket = socket;
-
-  socket.addEventListener('open', () => {
-    sendVoiceControl(true);
-    sendVoiceTitles();
-    if (!voiceToastShown) {
-      voiceToastShown = true;
-      toast('语音助手已连接，说「小教练」+ 指令试试');
-    }
-  });
-  socket.addEventListener('message', (event) => {
-    let message;
-    try {
-      message = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    handleVoiceMessage(message);
-  });
-  socket.addEventListener('close', () => {
-    voiceSocket = null;
-    voiceStatus = 'off';
-    if (state.settings.voiceCommands) {
-      voiceRetryTimer = setTimeout(connectVoice, 2500);
-    }
-  });
-  socket.addEventListener('error', () => {
-    voiceStatus = 'error';
-  });
-}
-
-function sendVoiceControl(enabled) {
-  if (voiceSocket && voiceSocket.readyState === WebSocket.OPEN) {
-    voiceSocket.send(JSON.stringify({ type: 'set_enabled', value: enabled }));
-  }
-}
-
-function sendVoiceTitles() {
-  if (!voiceSocket || voiceSocket.readyState !== WebSocket.OPEN) return;
-  const titles = [...new Set((state.videos || []).map((video) => video.title).filter(Boolean))];
-  voiceSocket.send(JSON.stringify({ type: 'sync_titles', titles }));
-}
-
-function disableVoice() {
-  // 保持连接以便再次开启；后端收到 false 会立即停掉麦克风
-  clearTimeout(voiceRetryTimer);
-  sendVoiceControl(false);
-  voiceStatus = 'paused';
-  syncVoiceButton();
-}
-
-function handleVoiceMessage(message) {
-  if (message.type === 'status') {
-    voiceStatus = message.state || 'unknown';
-    syncVoiceButton();
-    if (voiceStatus === 'error' && message.detail) {
-      toast(`语音助手不可用：${message.detail}`);
-    }
-    return;
-  }
-  if (message.type === 'reply') {
-    if (state.settings.voiceTips && message.text) speakText(message.text);
-    return;
-  }
-  if (message.type === 'asr') {
-    console.info(`[语音] ${message.text}（${message.asr_ms}ms）`);
-    // 识别要等 0.3s 静音尾巴 + 0.7s 推理，先回显听到的内容，等待感会短很多
-    if (state.settings.voiceTips && message.text) toast(`听到「${message.text}」`);
-    return;
-  }
-  if (message.type === 'command') {
-    runVoiceCommand(message).catch((error) => console.warn('语音指令执行失败', error));
-  }
-}
-
-function normalizeVoiceText(text) {
-  return String(text || '').toLowerCase().replace(/[^0-9a-z\u4e00-\u9fff]/g, '');
-}
-
-function voiceSimilarity(a, b) {
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  if (a.includes(b) || b.includes(a)) return 0.92;
-  const grams = (text) => {
-    const map = new Map();
-    for (let i = 0; i < text.length - 1; i += 1) {
-      const key = text.slice(i, i + 2);
-      map.set(key, (map.get(key) || 0) + 1);
-    }
-    return map;
-  };
-  const left = grams(a);
-  const right = grams(b);
-  let overlap = 0;
-  let total = 0;
-  left.forEach((count, key) => {
-    total += count;
-    overlap += Math.min(count, right.get(key) || 0);
-  });
-  right.forEach((count) => { total += count; });
-  return total ? (overlap * 2) / total : 0;
-}
-
-function findVideoByVoice(query) {
-  const target = normalizeVoiceText(query);
-  if (!target) return null;
-  let best = null;
-  let bestScore = 0;
-  for (const video of state.videos || []) {
-    const score = voiceSimilarity(target, normalizeVoiceText(video.title));
-    if (score > bestScore) {
-      best = video;
-      bestScore = score;
-    }
-  }
-  return bestScore >= 0.45 ? best : null;
-}
-
-const COACH_HELP_TEXT =
-  '可以说：暂停、继续、下一段、上一段、重播、从头重新播放、开始跟练、自动播放、手动播放、' +
-  '显示骨架、隐藏阴影、快一点、慢一点、原速、开始录制、结束录制、进度、收藏、安静，' +
-  '或者直接说课程名字。';
-
-/** 指令的统一入口：分支里自己播报的返回 'silent'，其余沿用后端回复文案 */
-async function runVoiceCommand(message) {
-  const result = await handleVoiceCommand(message);
-  if (result !== 'silent' && message.reply) speakCoachTip(message.reply);
-}
-
-async function handleVoiceCommand(message) {
-  const action = message.action;
-
-  if (action === 'play_video') {
-    let meta =
-      (state.videos || []).find((video) => video.id === message.video_id) ||
-      (state.remoteVideos || []).find((video) => video.id === message.video_id);
-    if (!meta && message.video_id) {
-      try {
-        meta = await api.getVideo(message.video_id);
-      } catch {
-        meta = null;
-      }
-    }
-    if (!meta && message.video) meta = findVideoByVoice(message.video);
-    if (!meta) {
-      toast(`没有找到「${message.video || ''}」`);
-      return;
-    }
-    await selectVideo(meta);
-    navigate('#/learning');
-    playSegment(0);
-    return;
-  }
-
-  if (action === 'start_practice') {
-    if (!state.video) return;
-    navigate('#/learning');
-    playSegment(state.current || 0);
-    return;
-  }
-
-  if (action === 'pause') {
-    teachVideo.pause();
-    return;
-  }
-
-  if (action === 'resume') {
-    if (state.route !== 'learning' || !state.video) return;
-    const segment = state.segments[state.current];
-    if (segment && teachVideo.currentTime >= segmentEndOf(segment) - 0.02) {
-      segmentEndLocked = false;
-      teachVideo.currentTime = segment.start || 0;
-    }
-    teachVideo.play().catch(() => {});
-    return;
-  }
-
-  if (action === 'skeleton_on' || action === 'skeleton_off') {
-    setSkeletonVisible(action === 'skeleton_on');
-    return;
-  }
-
-  if (action === 'shadow_on' || action === 'shadow_off') {
-    setShadowVisible(action === 'shadow_on');
-    return;
-  }
-
-  if (action === 'speed_up' || action === 'speed_down' || action === 'speed_normal') {
-    setSpeed(action === 'speed_normal' ? 1 : stepSpeed(action === 'speed_up' ? 1 : -1));
-    return;
-  }
-
-  if (action === 'autoplay_on' || action === 'autoplay_off') {
-    applySetting('autoplay', action === 'autoplay_on');
-    return; // 结果由后端 reply 播报
-  }
-
-  if (action === 'toggle_autoplay') {
-    const next = state.settings.autoplay === false;
-    applySetting('autoplay', next);
-    speakCoachTip(next ? '已切换成自动播放' : '已切换成手动播放');
-    return 'silent';
-  }
-
-  if (action === 'restart_video') {
-    if (!state.video) {
-      toast('先选一个课程再重新播放');
-      return 'silent';
-    }
-    if (state.route !== 'learning') {
-      navigate('#/learning'); // 进入跟练页本来就从第 1 段开始播
-    } else if (state.segments.length) {
-      playSegment(0);
-    } else {
-      teachVideo.currentTime = 0;
-      teachVideo.play().catch(() => {});
-    }
-    speakCoachTip(`从头重新播放《${state.video.title}》`);
-    return 'silent';
-  }
-
-  if (action === 'record_start' || action === 'record_stop') {
-    if (!state.video) {
-      toast('先选一个课程再录制');
-      return 'silent';
-    }
-    if (action === 'record_start' && !state.recording) {
-      if (state.route !== 'learning') {
-        navigate('#/learning');
-        await waitTeachingReady();
-      }
-      // 语音下指令时人已经站好了，再数 3 秒纯属干等：直接开录
-      await startRecording({ immediate: true });
-    }
-    if (action === 'record_stop' && state.recording) stopRecording();
-    // 开始/结束的播报由录制状态回调负责，这里不再重复
-    return 'silent';
-  }
-
-  if (action === 'report_progress') {
-    showCoachTip(progressLine());
-    return 'silent';
-  }
-
-  if (action === 'mute_coach') {
-    speakText('好的，我先安静，需要的时候再叫我');
-    state.settings.voiceTips = false;
-    saveSettings();
-    syncVisButtons();
-    return 'silent';
-  }
-
-  if (action === 'unmute_coach') {
-    state.settings.voiceTips = true;
-    saveSettings();
-    syncVisButtons();
-    return;
-  }
-
-  if (action === 'favorite') {
-    if (!state.video) return 'silent';
-    const added = toggleFav('videos', state.video.id);
-    renderStars();
-    speakCoachTip(added ? `已收藏《${state.video.title}》` : '已取消收藏');
-    return 'silent';
-  }
-
-  if (action === 'help') {
-    speakCoachTip(COACH_HELP_TEXT);
-    return 'silent';
-  }
-
-  if (!['next_segment', 'prev_segment', 'restart_segment'].includes(action)) return;
-  if (!state.video || !state.segments.length) return;
-  if (state.route !== 'learning') navigate('#/learning');
-  const total = state.segments.length;
-  if (action === 'restart_segment') playSegment(state.current || 0);
-  else if (action === 'next_segment') playSegment((state.current + 1) % total);
-  else playSegment((state.current - 1 + total) % total);
-}
-
-/* ---------------------------------------------- 语音指令用到的状态修改 */
-
-function setSkeletonVisible(visible) {
-  state.skeleton = visible;
-  state.settings.skeleton = visible;
-  saveSettings();
-  syncVisButtons();
-}
-
-function setShadowVisible(visible) {
-  state.shadows = visible;
-  state.settings.shadows = visible;
-  saveSettings();
-  syncVisButtons();
-}
-
-function setSpeed(rate) {
-  state.speed = rate;
-  state.settings.speed = rate;
-  saveSettings();
-  teachVideo.playbackRate = rate;
-  const select = $('speed-select');
-  if (select) select.value = String(rate);
-}
-
-/** 在 PLAYBACK_RATES 里挪一格，夹在两端 */
-function stepSpeed(direction) {
-  const index = PLAYBACK_RATES.indexOf(state.speed);
-  const from = index >= 0 ? index : PLAYBACK_RATES.indexOf(1);
-  const next = Math.min(PLAYBACK_RATES.length - 1, Math.max(0, from + direction));
-  return PLAYBACK_RATES[next];
-}
-
-/** 「现在到哪了」的口播文案 */
-function progressLine() {
-  if (!state.video) return '还没有选择课程，先说一个课程名字吧';
-  const total = state.segments.length;
-  const pct = Number.isFinite(lastOverlapPct) ? `，当前重合 ${Math.round(lastOverlapPct)}%` : '';
-  if (!total) return `${state.video.title}${pct}`;
-  return `第 ${state.current + 1} 段，共 ${total} 段${pct}`;
-}
-
-// 调试钩子：便于自动化验证部位判定与文案方向（不参与业务逻辑）
-window.__coachTest = { analyzeRegions, tipTextFor, TIP_REGIONS, progressLine };
-window.__voiceTest = {
-  handleVoiceMessage,
-  runVoiceCommand,
-  connectVoice,
-  findVideoByVoice,
-  get status() { return voiceStatus; },
-  get socketState() { return voiceSocket ? voiceSocket.readyState : -1; },
-};
-
-/** 挑覆盖最差的部位给一条提示；全部贴合时偶尔鼓励一句。 */
-function maybeCoachTip(regions) {
-  if (!regions.length) return;
-  const now = performance.now();
-
-  const candidates = regions.filter(
-    (r) => r.a >= TIP_MIN_PIXELS && r.b >= TIP_MIN_PIXELS && r.cover < TIP_MIN_COVER
-  );
-
-  if (!candidates.length) {
-    const solid = regions.filter((r) => r.a >= TIP_MIN_PIXELS);
-    const good = solid.length >= 3 && solid.every((r) => r.cover >= 0.72);
-    if (good && now - lastPraiseAt > PRAISE_INTERVAL_MS) {
-      lastPraiseAt = now;
-      showCoachTip('这个动作很贴合，保持住！');
-    }
-    return;
-  }
-
-  candidates.sort((x, y) => x.cover - y.cover);
-  const worst = candidates[0];
-  const last = regionTipAt.get(worst.region.key) || 0;
-  if (now - last < TIP_COOLDOWN_MS) return;
-  regionTipAt.set(worst.region.key, now);
-  showCoachTip(tipTextFor(worst));
 }
 
 function drawCameraOverlay() {
@@ -2820,16 +1772,18 @@ function drawCameraOverlay() {
   const prepared = prepareCanvas(cameraOverlay);
   if (!prepared || !cameraVideo.videoWidth) return;
   const { ctx, width, height } = prepared;
-  const rect = mediaRect(cameraVideo, width, height);
+  const rect = fitRect(width, height, cameraVideo.videoWidth, cameraVideo.videoHeight);
 
   if (!state.livePose) return;
 
-  // 摄像头画面只显示骨架：人物阴影集中在教学画面做对比，避免两侧重复
+  if (state.shadows && state.liveMask) {
+    drawShadow(ctx, state.liveMask, rect, '#00e5a0', 0.35);
+  }
   if (state.skeleton) {
     drawPose(ctx, state.livePose, rect, {
       color: '#00e5a0',
       lineWidth: 2.5,
-      alpha: livePoseAlpha(0.8),
+      alpha: 0.8,
       jointAlpha: 0.45,
       shadow: true,
     });
@@ -2843,6 +1797,15 @@ function drawCameraOverlay() {
     const mapped = mapPose(flippedTeach, teachRect, state.livePose, rect);
     if (!mapped) return;
 
+    if (state.shadows && state.video) {
+      const maskBitmap = getTeachMask(state.video.id, teaching.i);
+      if (maskBitmap) lastTeachMask = maskBitmap;
+      const activeMask = maskBitmap || lastTeachMask;
+      if (activeMask) {
+        const shadowRect = mapShadowRect(flippedTeach, teachRect, state.livePose, rect);
+        if (shadowRect) drawShadow(ctx, activeMask, shadowRect, '#ff5c8a', 0.22, true);
+      }
+    }
     drawPose(ctx, mapped, rect, {
       color: '#ff5c8a',
       lineWidth: 2.5,
@@ -2853,108 +1816,9 @@ function drawCameraOverlay() {
   }
 }
 
-/**
- * 骨架插值：服务端 ~20fps 回一次结果，绘制循环是 60fps。
- * 每帧把显示骨架朝最新结果挪 92%（≈1 帧内到位，约 16ms）——原先 80% 相当于
- * 又叠了一层 ~2 帧的低通滤波，和服务端平滑叠加后才显得「手比画面慢半拍」。
- * 超过 700ms 没有新结果说明链路卡了/人离开画面，先保持原样别乱飘。
- */
-function smoothLivePose() {
-  const raw = state.livePoseRaw;
-  if (!raw) {
-    state.livePose = null;
-    return;
-  }
-  const stale = performance.now() - state.livePoseAt > 700;
-  state.livePose = stale || !state.livePose ? raw : smoothPose(state.livePose, raw, 0.92);
-}
-
-/**
- * 服务端漏过来的漂移帧，前端再挡一道：新骨架相对当前画面整块瞬移（>0.55 个躯干）
- * 就先不画，等下一帧确认——连续两帧都落在同一个新位置，说明人真的换位置了，立刻认账。
- * 拦下的那一帧保持上一帧画面，观感是"卡一下"而不是"抽到天花板再弹回来"。
- */
-function guardLivePose(pose, stale) {
-  if (!pose) return pose;
-  const reference = state.livePose;
-  if (!reference || stale) return pose; // 还没画面 / 服务端补帧：不做判断
-  if (!isTeleport(pose, reference)) {
-    state.livePendingPose = null;
-    return pose;
-  }
-  const pending = state.livePendingPose;
-  if (pending && !isTeleport(pose, pending)) {
-    state.livePendingPose = null;
-    return pose; // 两帧都指向新位置：人在动，放行
-  }
-  state.livePendingPose = pose;
-  perf.teleportHold = (perf.teleportHold || 0) + 1;
-  return null;
-}
-
-/* 丢帧补齐的淡出：后端拿不到人时会沿用上一帧骨架（hold_ms），这里按「已经撑了多久」
-   调暗——前 40% 保持满亮度，短抖动完全无感；后 60% 线性降到 0，等后端到点返回 null
-   时骨架已经看不见，不会硬切消失。 */
-const LIVE_STALE_SOLID = 0.4;
-function livePoseAlpha(base) {
-  if (!state.liveStale) return base;
-  const limit = state.liveHoldMs || 600;
-  const progress = Math.min(1, Math.max(0, performance.now() - state.liveStaleAt) / limit);
-  if (progress <= LIVE_STALE_SOLID) return base;
-  return base * (1 - (progress - LIVE_STALE_SOLID) / (1 - LIVE_STALE_SOLID));
-}
-
-/* 阴影只在「跟上当前画面」时才画：掩码是异步解码的，一旦 WS 卡顿或丢帧，
-   旧掩码会留在屏幕上变成一块和人对不上的绿影（看起来像阴影比人大一圈）。 */
-const LIVE_MASK_MAX_AGE = 140;
-
-function freshLiveMask() {
-  if (!state.liveMask) return null;
-  if (!state.liveMaskAt) return state.liveMask;
-  return performance.now() - state.liveMaskAt <= LIVE_MASK_MAX_AGE ? state.liveMask : null;
-}
-
-/* 叠加层自检：主线程被绘制吃满时，摄像头抓帧（toBlob 回调）会被拖到 100ms 以上，
-   表现就是「骨骼很慢」。这里实测每帧绘制耗时、rAF 帧率和长任务，自适应降倍率，
-   并把数字交给 live.js 报给服务端（/api/perf）。 */
-const overlayDiag = { rafFps: 0, drawFps: 0, drawMs: 0, longMs: 0 };
-window.__dmDiag = overlayDiag;
-try {
-  if (typeof PerformanceObserver === 'function') {
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) overlayDiag.longMs += entry.duration;
-    }).observe({ entryTypes: ['longtask'] });
-  }
-} catch {
-  /* 不支持 longtask 就只保留其余指标 */
-}
-
-// 骨架叠加的刷新间隔：有显卡加速时每 12ms 一画（约 60fps，和摄像头同频），
-// 软件渲染时降到 34ms（约 29fps）——CPU 光栅化下多画只是白吃主线程，还会拖慢抓帧编码
-const OVERLAY_MIN_INTERVAL = LOW_GPU ? 34 : 12;
-let lastOverlayAt = 0;
-let overlayDtEma = 16.7;
-let overlayDrawEma = 8;
-
 function overlayLoop() {
-  const now = performance.now();
-  const dt = lastOverlayAt ? now - lastOverlayAt : 16.7;
-  lastOverlayAt = now;
-  overlayDtEma = overlayDtEma * 0.9 + dt * 0.1;
-  overlayDiag.rafFps = 1000 / Math.max(1, overlayDtEma);
-
-  if (dt >= OVERLAY_MIN_INTERVAL) {
-    smoothLivePose();
-    drawTeachOverlay();
-    drawCameraOverlay();
-    const cost = performance.now() - now;
-    overlayDrawEma = overlayDrawEma * 0.9 + cost * 0.1;
-    overlayDiag.drawMs = overlayDrawEma;
-    overlayDiag.drawFps = 1000 / Math.max(1, dt + cost);
-    // 持续偏慢就降倍率：先降到 1.5x，还慢退回 1x（1080p 下骨架线依旧清晰）
-    if (overlayDrawEma > 24 && overlayDprCap > 1.5) overlayDprCap = 1.5;
-    else if (overlayDrawEma > 40 && overlayDprCap > 1) overlayDprCap = 1;
-  }
+  drawTeachOverlay();
+  drawCameraOverlay();
   requestAnimationFrame(overlayLoop);
 }
 
@@ -2967,7 +1831,6 @@ const player = new ReplayPlayer({
   playButton: $('replay-toggle'),
   getTeachFrames: getTeachFramesFor,
   onState: (playing) => setPlayIcon(playing),
-  onFrame: () => { perf.replay += 1; },
   getTeachMasks: async (videoId) => {
     if (!teachMaskFrames.has(videoId)) {
       let url = state.video?.id === videoId ? state.video?.masks_url : null;
@@ -3016,28 +1879,23 @@ function setPlayIcon(playing) {
   button.classList.toggle('is-playing', playing);
   button.setAttribute('aria-label', playing ? '暂停' : '播放');
   $('replay-root')?.classList.toggle('is-playing', playing);
-  // 播放中鼠标不动一会儿就把控制条收起来；暂停时先留着，方便点播放/拖进度
   if (playing) dismissIdle();
-  else showReplayControls();
+  else {
+    $('replay-root')?.classList.remove('is-idle');
+    if (idleTimer) window.clearTimeout(idleTimer);
+    idleTimer = 0;
+  }
 }
 
-/** 立刻把控制条叫回来，并且不重新开始计时（进页面时用，别让控件一上来就消失） */
-function showReplayControls() {
+/** 播放中鼠标静止一会儿就把控件淡出，把整块画面还给视频；动一下鼠标立刻回来 */
+function dismissIdle() {
   const root = $('replay-root');
   if (!root) return;
   root.classList.remove('is-idle');
   if (idleTimer) window.clearTimeout(idleTimer);
-  idleTimer = 0;
-}
-
-/** 鼠标静止一会儿就把控件淡出，把整块画面还给视频；动一下鼠标立刻回来 */
-function dismissIdle() {
-  const root = $('replay-root');
-  if (!root) return;
-  showReplayControls();
   idleTimer = window.setTimeout(() => {
     idleTimer = 0;
-    if (root.classList.contains('is-cinema')) {
+    if (root.classList.contains('is-playing') && root.classList.contains('is-cinema')) {
       root.classList.add('is-idle');
     }
   }, 2400);
@@ -3266,15 +2124,14 @@ function replayCamLoop() {
   }
 
   note.hidden = true;
-  const rect = mediaRect(video, width, height);
-  const shadowMask = state.shadows ? freshLiveMask() : null;
-  if (shadowMask) {
-    drawShadow(ctx, shadowMask, rect, '#00e5a0', livePoseAlpha(0.3));
+  const rect = fitRect(width, height, video.videoWidth, video.videoHeight);
+  if (state.shadows && state.liveMask) {
+    drawShadow(ctx, state.liveMask, rect, '#00e5a0', 0.3);
   }
   drawPose(ctx, state.livePose, rect, {
     color: '#00e5a0',
     lineWidth: 2.6,
-    alpha: livePoseAlpha(0.85),
+    alpha: 0.85,
     jointAlpha: 0.45,
     shadow: true,
   });
@@ -3297,8 +2154,6 @@ function closeReplayCam() {
 
 function sessionThumb(session) {
   if (session.demo && session.cover) return session.cover;
-  // 抓帧失败/刚按下录制就断开会产生 0 帧的会话，硬拼帧地址只会得到 404 破图
-  if (session.frame_count === 0) return '';
   if (session.thumbnail_url) return mediaUrl(session.thumbnail_url);
   return mediaUrl(`/media/sessions/${session.id}/frames/00001.jpg`);
 }
@@ -3342,8 +2197,6 @@ async function refreshSessions(selectFirst = false) {
     /* 离线时仍展示完整、可播放的本地演示记录 */
   }
   state.sessions = [...remote, ...buildDemoSessions()];
-  // 先把新回放的时长并入累计计时，再渲染——删除回放后这里的数字不会回退
-  accumulateStats();
   renderHistory();
   renderCorrectFilmstrip();
   renderRail();
@@ -3370,9 +2223,8 @@ function renderHistory() {
       row.dataset.id = session.id;
       row.tabIndex = 0;
       row.setAttribute('role', 'button');
-      const thumb = sessionThumb(session);
       row.innerHTML = `
-        ${thumb ? `<img class="history-row__thumb" src="${thumb}" alt="" loading="lazy" />` : '<span class="history-row__thumb history-row__thumb--empty"></span>'}
+        <img class="history-row__thumb" src="${sessionThumb(session)}" alt="" loading="lazy" />
         <span class="history-row__body">
           <b>${escapeHtml(session.title)}</b>
           <small>${formatTime(session.duration)} · ${session.frame_count} 帧 · ${formatDate(session.created_at)}</small>
@@ -3407,50 +2259,19 @@ function renderHistory() {
   if (!state.videos.length) {
     stars.innerHTML = '<p class="empty-hint">还没有课程，先去上传一个教学视频</p>';
   } else {
-    // 学习进度：同一门课的所有回放里，挑「跟随良好占比最高」的那条当样本，
-    // 显示这条回放里跟随良好的片段占全部片段的比例（不是平均相似度，也不是练习次数）
-    // 内置课程的 id 是 local-xxx，回放里记的是后端视频 id（backendId），两边都要能对上
-    const best = new Map();
-    const replayCount = new Map();
-    const note = (key, stat) => {
-      if (!key) return;
-      const current = best.get(key);
-      if (!current || stat.ratio > current.ratio) best.set(key, stat);
-    };
-    state.sessions.forEach((session) => {
-      // 演示回放（local-demo-*）只是页面占位，不能算进"练习过几次"
-      if (!session.video_id || session.demo) return;
-      // 有多少条回放（不管能不能评分），用于区分"没练过"和"练了但帧数太少"
-      replayCount.set(session.video_id, (replayCount.get(session.video_id) || 0) + 1);
-      const scored = session.follow?.scored || 0;
-      if (!scored) return;
-      const stat = { ratio: (session.follow.good || 0) / scored, good: session.follow.good || 0, scored };
-      note(session.video_id, stat);
-    });
-
+    const maxSegments = Math.max(...state.videos.map((video) => video.segments?.length || 0), 1);
     state.videos.forEach((video) => {
-      const stat = best.get(video.id) || best.get(video.backendId);
-      const replays = replayCount.get(video.id) || replayCount.get(video.backendId) || 0;
-      const percent = stat ? Math.round(stat.ratio * 100) : 0;
+      const percent = Math.round(((video.segments?.length || 0) / maxSegments) * 100);
       const row = document.createElement('div');
       row.className = 'progress-row';
       row.innerHTML = `
         <div class="progress-row__top">
           <b>${escapeHtml(video.title)}</b>
-          <span>${
-            stat
-              ? `跟随良好 ${percent}%（${stat.good}/${stat.scored} 片段）`
-              : replays
-                ? `${replays} 条回放 · 暂无评分数据`
-                : `${video.segments?.length || 0} 片段 · 暂无练习回放`
-          }</span>
+          <span>${video.segments?.length || 0} 片段 · ${video.pose_status === 'ready' ? '骨架就绪' : '分析中'}</span>
         </div>
-        <div class="progress-row__bar"><i style="width:${stat ? Math.max(2, percent) : 0}%"></i></div>
+        <div class="progress-row__bar"><i style="width:${Math.max(6, percent)}%"></i></div>
       `;
       row.style.cursor = 'pointer';
-      row.title = stat
-        ? `按跟随良好的片段占比计算：取该课程下表现最好的那条回放（共 ${replays} 条）`
-        : '';
       row.addEventListener('click', () => openCourse(video.id));
       stars.appendChild(row);
     });
@@ -3603,43 +2424,6 @@ async function deleteSession(sessionId) {
   }
 }
 
-/** 删除上传素材：视频、切片、骨架与轮廓一起删，练习回放不受影响 */
-async function deleteVideo(meta) {
-  if (!meta || meta.local || meta.builtin) return;
-  const ok = confirm(
-    `确定删除素材「${meta.title}」吗？\n视频、切片、骨架与人物轮廓会一起删除，已录制的练习回放不受影响。`
-  );
-  if (!ok) return;
-  try {
-    await api.deleteVideo(meta.id);
-  } catch (error) {
-    toast(`删除失败：${error.message}`, 'error');
-    return;
-  }
-
-  // 清掉这个素材在前端留下的缓存与收藏
-  videoSizeCache.delete(meta.id);
-  state.teachCache.delete(meta.id);
-  teachMaskFrames.delete(meta.id);
-  state.remoteVideos = (state.remoteVideos || []).filter((video) => video.id !== meta.id);
-  state.favs.videos = state.favs.videos.filter((id) => id !== meta.id);
-  saveFavs();
-
-  const isCurrent = state.video?.id === meta.id;
-  if (isCurrent) {
-    player.pause();
-    teachVideo.pause();
-    state.video = null;
-    state.segments = [];
-    state.current = 0;
-    state.teachFrames = [];
-    lastTeachMask = null;
-  }
-  await loadLibrary({ silent: true });
-  if (isCurrent) navigate('#/classes');
-  toast('素材已删除');
-}
-
 function stepSession(direction) {
   if (!state.sessions.length) return;
   const index = state.sessions.findIndex((item) => item.id === state.currentSessionId);
@@ -3648,25 +2432,34 @@ function stepSession(direction) {
   navigate(`#/correct/${state.sessions[next].id}`);
 }
 
-/*
- * 跟随度由后端统一计算（backend/app/services/follow_score.py）：
- * 关节夹角（与身材、画幅无关）+ DTW 时间对齐，取 60 格的平均分。
- * 回放页的分段条和 History 的「学习进度」读同一份结果，
- * 不会出现「分段条 43%、进度条 45%」这种两处对不上的情况。
- */
-const FOLLOW_GOOD_RATIO = 0.7;
+/* 跟随度：髋部对齐 + 躯干归一化后比较关键点距离，映射到 0~1 */
+function poseSimilarity(a, b) {
+  const midpoint = (p, q) => (p && q ? { x: (p[0] + q[0]) / 2, y: (p[1] + q[1]) / 2 } : null);
+  const shoulderA = midpoint(a[11], a[12]);
+  const hipA = midpoint(a[23], a[24]);
+  const shoulderB = midpoint(b[11], b[12]);
+  const hipB = midpoint(b[23], b[24]);
+  if (!shoulderA || !hipA || !shoulderB || !hipB) return 0;
 
-/** 一条回放的跟随度：优先用列表里带来的缓存，没有再问后端 */
-async function getFollow(session) {
-  if (!session?.id) return null;
-  if (session.follow?.buckets?.length) return session.follow;
-  try {
-    const follow = await api.getFollow(session.id);
-    session.follow = follow;
-    return follow;
-  } catch {
-    return null;
-  }
+  const scaleA = Math.hypot(shoulderA.x - hipA.x, shoulderA.y - hipA.y) || 1;
+  const scaleB = Math.hypot(shoulderB.x - hipB.x, shoulderB.y - hipB.y) || 1;
+  const joints = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+
+  let sum = 0;
+  let count = 0;
+  joints.forEach((index) => {
+    const p = a[index];
+    const q = b[index];
+    if (!p || !q) return;
+    const ax = (p[0] - hipA.x) / scaleA;
+    const ay = (p[1] - hipA.y) / scaleA;
+    const bx = (q[0] - hipB.x) / scaleB;
+    const by = (q[1] - hipB.y) / scaleB;
+    sum += Math.hypot(ax - bx, ay - by);
+    count += 1;
+  });
+  if (!count) return 0;
+  return Math.max(0, Math.min(1, 1 - sum / count / 1.15));
 }
 
 /**
@@ -3675,15 +2468,6 @@ async function getFollow(session) {
  * 点任意一格就跳到那一格对应的时间点，也就是"跳到对应的片段"。
  */
 const RIBBON_CELLS = 6;
-
-/** 平均跟随度：≥90% 绿、<90% 红；没有数值时保持中性色 */
-function paintMatchScore(el, text, ratio) {
-  if (!el) return;
-  el.textContent = text;
-  const hasRatio = Number.isFinite(ratio);
-  el.classList.toggle('is-good', hasRatio && ratio >= FOLLOW_GOOD_RATIO);
-  el.classList.toggle('is-bad', hasRatio && ratio < FOLLOW_GOOD_RATIO);
-}
 
 /** 片段在完整视频时间轴上的起止；没有 masterStart 时退回片段自身的起止 */
 const segStart = (segment) => (Number.isFinite(segment?.masterStart) ? segment.masterStart : segment?.start || 0);
@@ -3695,9 +2479,8 @@ function ribbonMarkup(blocks) {
     .map((block, index) => {
       const cells = block.cells
         .map((cell) => {
-          const cls = cell.idle ? ' is-idle' : cell.bad ? ' is-bad' : ' is-good';
-          const label = cell.label ? ` title="${cell.label}"` : '';
-          return `<i class="ribbon-cell${cls}" data-t="${cell.t.toFixed(2)}"${label}></i>`;
+          const cls = cell.bad ? ' is-bad' : cell.idle ? ' is-idle' : '';
+          return `<i class="ribbon-cell${cls}" data-t="${cell.t.toFixed(2)}"></i>`;
         })
         .join('');
       return `<span class="ribbon-block" data-seg="${index}" data-start="${block.start.toFixed(2)}">${cells}</span>`;
@@ -3717,26 +2500,20 @@ async function renderErrorRibbon(session) {
     const segments = session.segments?.length
       ? session.segments
       : [{ index: 0, start: 0, end: session.duration || 0 }];
-    // 演示数据没有逐帧骨架：整体 ≥90% 就全绿，否则按固定图案撒几格「需要纠正」
-    const demoGood = session.score >= FOLLOW_GOOD_RATIO * 100;
+    const badEvery = session.score >= 90 ? 16 : 8;
 
     replayBlocks = segments.map((segment, index) => {
       const from = segStart(segment);
       const span = Math.max(0.4, segEnd(segment) - from);
-      const cells = Array.from({ length: RIBBON_CELLS }, (_, cell) => {
-        const spot = !demoGood && (index * 5 + cell * 3 + session.id.length) % 8 === 0;
-        return {
-          good: !spot,
-          bad: spot,
-          t: from + ((cell + 0.5) / RIBBON_CELLS) * span,
-          label: spot ? '需要纠正' : '跟随良好',
-        };
-      });
+      const cells = Array.from({ length: RIBBON_CELLS }, (_, cell) => ({
+        bad: (index * 5 + cell * 3 + session.id.length) % badEvery === 0,
+        t: from + ((cell + 0.5) / RIBBON_CELLS) * span,
+      }));
       return { seg: index, start: from, end: segEnd(segment), cells };
     });
 
     ribbon.innerHTML = ribbonMarkup(replayBlocks);
-    paintMatchScore(score, `平均跟随度 ${session.score}%`, session.score / 100);
+    score.textContent = `平均跟随度 ${session.score}%`;
     markRibbonActive();
     updateRibbonHead(replayTime());
     return;
@@ -3757,45 +2534,48 @@ async function renderErrorRibbon(session) {
       },
     ];
     ribbon.innerHTML = ribbonMarkup(replayBlocks);
-    paintMatchScore(score, label);
+    score.textContent = label;
     updateRibbonHead(replayTime());
   };
 
-  if (!session?.id || !session.video_id) {
+  if (!session?.frames?.length || !session.video_id) {
     idleBlocks('--');
     return;
   }
 
-  const follow = await getFollow(session);
-  if (!follow?.buckets?.length) {
-    // 帧数太少（早期软件渲染下一条 7 秒的录制只剩几帧）后端会拒绝评分，
-    // 这时说"骨架未就绪"会误导，直接点明原因
-    const density = (session.frame_count || session.frames?.length || 0) / Math.max(session.duration || 0, 0.1);
-    idleBlocks(density < 6 ? '该回放帧数过少，无法评分' : '骨架未就绪');
+  let teachFrames = [];
+  try {
+    teachFrames = await getTeachFramesFor(session.video_id);
+  } catch {
+    teachFrames = [];
+  }
+  if (!teachFrames.length) {
+    idleBlocks('骨架未就绪');
     return;
   }
 
-  const duration = session.duration || session.frames?.at(-1)?.t || follow.buckets.at(-1)?.t || 0;
-  const cells = follow.buckets.map((bucket) => {
-    const scored = typeof bucket.s === 'number';
-    const good = scored && bucket.s >= FOLLOW_GOOD_RATIO;
-    return {
-      t: bucket.t,
-      good,
-      bad: scored && !good,
-      idle: !scored,
-      label: scored ? `${good ? '跟随良好' : '需要纠正'} ${Math.round(bucket.s * 100)}%` : '无骨架数据',
-    };
+  const duration = session.duration || session.frames.at(-1)?.t || 0;
+  const start = session.teach_start ?? 0;
+  const rate = session.teach_rate || 1;
+  let sum = 0;
+  let count = 0;
+
+  const cells = Array.from({ length: BUCKETS }, (_, bucket) => {
+    const t = (duration * (bucket + 0.5)) / BUCKETS;
+    const record = poseAt(session.frames, t);
+    const reference = poseAt(teachFrames, start + t * rate);
+    let similarity = 0;
+    if (record?.pose && reference?.pose) {
+      similarity = poseSimilarity(record.pose, reference.pose);
+      sum += similarity;
+      count += 1;
+    }
+    return { t, bad: Boolean(similarity) && similarity < 0.55, idle: !similarity };
   });
 
   replayBlocks = [{ seg: 0, start: 0, end: duration, cells }];
   ribbon.innerHTML = ribbonMarkup(replayBlocks);
-  const scored = follow.scored > 0;
-  paintMatchScore(
-    score,
-    scored ? `平均跟随度 ${Math.round(follow.ratio * 100)}%` : '--',
-    scored ? follow.ratio : undefined
-  );
+  score.textContent = count ? `平均跟随度 ${Math.round((sum / count) * 100)}%` : '--';
   updateRibbonHead(replayTime());
 }
 
@@ -3874,168 +2654,6 @@ async function runSearch() {
 
 /* ------------------------------------------------------ 跟练界面：分屏 / 弹窗 / 灵动岛 */
 
-/* ---------------------------------------------------------- 录制的开始与收尾 */
-
-let recordStartedAt = 0; // 本次录制起点（performance.now）
-let recordWatchTimer = 0;
-let recordStopSent = false;
-let recordSpan = 0; // 本段计划录制时长（视频秒）
-
-function stopRecording() {
-  if (!state.recording || recordStopSent) return;
-  recordStopSent = true;
-  live.sendRecordStop();
-}
-
-function startRecordWatch(spanSeconds) {
-  stopRecordWatch();
-  recordSpan = Math.max(0, Number(spanSeconds) || 0);
-  recordStopSent = false;
-  recordWatchTimer = window.setInterval(checkRecordWatch, 100);
-}
-
-function stopRecordWatch() {
-  if (recordWatchTimer) {
-    clearInterval(recordWatchTimer);
-    recordWatchTimer = 0;
-  }
-  recordSpan = 0;
-}
-
-/**
- * 录制到点自动收尾。
- *
- * 原来只靠 handleSegmentEnd() 在 timeupdate 里判断段末，而那条路径会因为
- * segmentEndLocked 没复位、教学视频被暂停、或段信息缺失（segmentEndOf 返回 0）
- * 静默 return——表现就是「7 秒到了还在录」。这里独立计时，双保险：
- * 教学视频播到段末立刻停；视频没走完（暂停/卡住/跳段失败）就用墙钟兜底，
- * 最多比计划多录 1.5 秒。
- */
-function checkRecordWatch() {
-  if (!state.recording || recordStopSent) return;
-  const segment = state.segments[state.current];
-  const end = segmentEndOf(segment);
-  if (end > 0 && teachVideo.currentTime >= end - 0.08) {
-    stopRecording();
-    return;
-  }
-  if (!recordSpan || !recordStartedAt) return;
-  const rate = teachVideo.playbackRate || 1;
-  const elapsed = (performance.now() - recordStartedAt) / 1000;
-  if (elapsed >= recordSpan / rate + 1.5) stopRecording();
-}
-
-/**
- * 等跟练页把教学视频挂上。navigate() 只改 hash，页面渲染和视频 src 赋值是异步的，
- * 语音「开始录制」紧跟着就跑，不等一下会对着还没加载的视频 seek。
- */
-async function waitTeachingReady(timeout = 2500) {
-  const deadline = performance.now() + timeout;
-  while (performance.now() < deadline) {
-    if (state.route === 'learning' && teachVideo.readyState >= 1) return true;
-    await sleep(50);
-  }
-  return false;
-}
-
-/** 把教学视频精确对到某段第一帧（seek 是异步的，必须等 seeked 才可靠）。 */
-async function seekToSegmentStart(index) {
-  const segment = state.segments[index];
-  if (!segment) return teachVideo.currentTime;
-  // 刚进入跟练页时元数据可能还没到，直接改 currentTime 会被丢掉
-  if (teachVideo.readyState < 1) {
-    try {
-      await waitVideoEvent(teachVideo, 'loadedmetadata', 3000);
-    } catch {
-      /* 加载失败就按当前时间开录 */
-    }
-  }
-  const target = segment.start || 0;
-  teachVideo.pause();
-  if (Math.abs(teachVideo.currentTime - target) > 0.04) {
-    // 先挂监听再 seek，避免 seeked 抢在监听之前触发
-    const seeked = waitVideoEvent(teachVideo, 'seeked', 1500).catch(() => {});
-    teachVideo.currentTime = target;
-    await seeked;
-    // 有些编码 seek 完会落在关键帧附近，这里再纠一次（瞬时且不等待）
-    if (Math.abs(teachVideo.currentTime - target) > 0.1) teachVideo.currentTime = target;
-  }
-  updateSegProgress();
-  return target;
-}
-
-/**
- * 开始录制。
- * immediate=true 供语音指令使用：用户说完「开始录制」时人已经站好了，
- * 再数 3 秒纯属干等，直接开录 + 播报一句确认。
- */
-async function startRecording({ immediate = false } = {}) {
-  if (!state.video) {
-    toast('请先选择一个教学视频', 'error');
-    return;
-  }
-  if (state.recording || countdownActive) return;
-
-  clearTimeout(autoplayTimer);
-  autoplayTimer = 0;
-  // 需求：点击开始录制后立即切换为左右分屏（左教学 / 右摄像头）
-  enterRecordingLayout();
-
-  if (!live.running) {
-    await ensureLive();
-    if (!live.running) {
-      exitRecordingLayout();
-      return;
-    }
-  }
-
-  // 倒计时期间必须停住教学视频：否则 3 秒数完，画面已经从片段中段开始了
-  teachVideo.pause();
-
-  const seconds = immediate ? 0 : Number($('countdown-select').value) || 0;
-  if (seconds > 0) {
-    countdownActive = true;
-    const overlay = $('countdown-overlay');
-    const num = $('countdown-num');
-    const label = $('record-btn').querySelector('span');
-    for (let left = seconds; left > 0 && live.running && !state.recording; left -= 1) {
-      overlay.hidden = false;
-      num.textContent = String(left);
-      label.textContent = `${left}s 后开始`;
-      await sleep(1000);
-    }
-    overlay.hidden = true;
-    label.textContent = state.recording ? '结束录制' : '开始录制';
-    countdownActive = false;
-    if (!live.running || state.recording) {
-      if (!state.recording) exitRecordingLayout();
-      return;
-    }
-  }
-
-  // 段末锁可能还停在上一次自动连播上，先复位，否则录制收尾判断会被直接跳过
-  segmentEndLocked = false;
-
-  const segment = state.segments[state.current];
-  const startAt = await seekToSegmentStart(state.current);
-  // 段信息缺 end 时用视频总长兜底，别让墙钟计时因为 span=0 直接失效
-  let span = segment ? Math.max(0, segmentEndOf(segment) - (segment.start || 0)) : 0;
-  if (!span && Number.isFinite(teachVideo.duration)) {
-    span = Math.max(0, teachVideo.duration - startAt);
-  }
-
-  recordStartedAt = performance.now();
-  live.sendRecordStart({
-    video_id: state.video.id,
-    segment_index: state.current,
-    teach_time: Number(startAt.toFixed(3)),
-    teach_rate: Number(teachVideo.playbackRate.toFixed(3)),
-    title: `${state.video.title} · 片段 ${state.current + 1}`,
-  });
-  startRecordWatch(span);
-  teachVideo.play().catch(() => {});
-}
-
 function enterRecordingLayout() {
   $('learn-stage').classList.add('is-recording');
   showDock();
@@ -4095,63 +2713,8 @@ function hideDock() {
 function scheduleDockHide() {
   clearTimeout(dockHideTimer);
   dockHideTimer = setTimeout(() => {
-    // 弹层开着、或者鼠标正停在控制条上时先别收，免得点一半消失
-    if (!$('dock-pop')?.hidden) return;
-    if ($('stage-dock')?.matches(':hover')) return;
-    hideDock();
-  }, 1400);
-}
-
-/**
- * 控制条的「片段 / 设置」两个按钮。
- * 次要开关（倍速、倒计时、骨架、阴影、自动播放、语音、对比轮廓）都收进设置弹层里，
- * 画面上只留一行，跟练时不再挡住动作。
- */
-function bindDockMenus() {
-  const dock = $('stage-dock');
-  const pop = $('dock-pop');
-  const more = $('dock-more');
-  const films = $('dock-films');
-  const carousel = $('learn-carousel');
-  if (!dock || !pop || !more) return;
-
-  const setPop = (open) => {
-    pop.hidden = !open;
-    more.setAttribute('aria-expanded', String(open));
-    more.classList.toggle('is-on', open);
-    if (open) showDock();
-  };
-
-  more.addEventListener('click', (event) => {
-    event.stopPropagation();
-    setPop(pop.hidden);
-  });
-
-  films?.addEventListener('click', () => {
-    const open = !!(carousel && carousel.hidden);
-    if (!carousel) return;
-    carousel.hidden = !open;
-    dock.classList.toggle('is-films', open);
-    films.setAttribute('aria-expanded', String(open));
-    films.classList.toggle('is-on', open);
-    if (open) {
-      showDock();
-      renderFilmstrip();
-    }
-  });
-
-  document.addEventListener('pointerdown', (event) => {
-    if (pop.hidden) return;
-    if (pop.contains(event.target) || more.contains(event.target)) return;
-    setPop(false);
-  });
-
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !pop.hidden) setPop(false);
-  });
-
-  // 鼠标一离开控制条就收，别让它一直贴在画面上
-  dock.addEventListener('pointerleave', scheduleDockHide);
+    if (!$('stage-dock')?.matches(':hover')) hideDock();
+  }, 2600);
 }
 
 /** 鼠标在界面内持续移动 1.5 秒后，弹出播放控制 */
@@ -4225,71 +2788,16 @@ function formatDurationLong(seconds) {
   return `${minutes}m`;
 }
 
-/** 《古风燃脂》系列的标识：大师课时长只统计这条线。 */
-const MASTER_KEYWORD = '古风燃脂';
-
-function isMasterSession(session) {
-  if (!session) return false;
-  if (String(session.title || '').includes(MASTER_KEYWORD)) return true;
-  const course = state.localCourses?.find((item) => item.id === session.video_id);
-  return Boolean(course && String(course.title || '').includes(MASTER_KEYWORD));
-}
-
-/** 把还没统计过的回放并入累加器；删除回放不会从这里扣回去。 */
-function accumulateStats() {
-  if (!state.statsAcc) state.statsAcc = loadProfileStats();
-  const acc = state.statsAcc;
-  const counted = new Set(acc.counted);
-  let changed = false;
-  for (const session of state.sessions || []) {
-    if (!isRealSession(session)) continue; // 示例回放不计入学习时长
-    const id = session.id;
-    if (!id || counted.has(id)) continue;
-    const seconds = Math.max(0, Number(session.duration) || 0);
-    acc.total += seconds;
-    if (isMasterSession(session)) acc.master += seconds;
-    counted.add(id);
-    changed = true;
-  }
-  if (changed) {
-    // 只保留最近的 id，防止 localStorage 无限膨胀
-    acc.counted = Array.from(counted).slice(-STATS_MAX_COUNTED);
-    writeJson(PROFILE_STATS_KEY, { v: STATS_VERSION, total: acc.total, master: acc.master, counted: acc.counted });
-  }
-  return acc;
-}
-
 function profileStats() {
-  const acc = accumulateStats();
-  return {
-    total: acc.total,
-    master: acc.master,
-    // 练习视频 = 当前还在的真实回放（删掉的自动出列，示例数据不算）
-    count: (state.sessions || []).filter(isRealSession).length,
-    // 收藏 = 课程收藏 + 回放收藏，取消收藏后立刻减少
-    favs: (state.favs?.videos?.length || 0) + (state.favs?.sessions?.length || 0),
-  };
+  return state.demoStats;
 }
-
-/** 调试用：控制台执行 __dmStats() 可以看到四项统计的原始来源。 */
-window.__dmStats = () => {
-  const stats = profileStats();
-  return {
-    ...stats,
-    replaySeconds: state.statsAcc?.total || 0,
-    masterSeconds: state.statsAcc?.master || 0,
-    countedReplays: state.statsAcc?.counted?.length || 0,
-    favVideos: state.favs?.videos?.length || 0,
-    favSessions: state.favs?.sessions?.length || 0,
-  };
-};
 
 function renderProfileStats() {
   const data = profileStats();
   const cards = [
-    { label: '累计学习时长', value: formatDurationLong(data.total), hint: '所有练习回放时长累加，删除回放不回退' },
-    { label: '大师课时长', value: formatDurationLong(data.master), hint: '《古风燃脂》系列练习累计' },
-    { label: '练习视频', value: String(data.count), hint: '当前保存的回放数量' },
+    { label: '累计学习时长', value: formatDurationLong(data.total), hint: '所有练习回放时长之和' },
+    { label: '大师课时长', value: formatDurationLong(data.master), hint: '古风燃脂系列练习累计' },
+    { label: '练习视频', value: String(data.count), hint: '录制并保存的回放数量' },
     { label: '收藏', value: String(data.favs), hint: '课程与回放收藏合计' },
   ];
   $('profile-stats').innerHTML = cards
@@ -4367,12 +2875,6 @@ function renderSettings() {
   const dark = document.documentElement.dataset.theme === 'dark';
   const rows = [
     {
-      key: 'autoplay',
-      label: '教程自动连播',
-      type: 'toggle',
-      value: state.settings.autoplay !== false,
-    },
-    {
       key: 'speed',
       label: '默认播放倍速',
       type: 'select',
@@ -4381,20 +2883,6 @@ function renderSettings() {
     },
     { key: 'skeleton', label: '默认显示骨架', type: 'toggle', value: state.settings.skeleton },
     { key: 'shadows', label: '默认显示人物阴影', type: 'toggle', value: state.settings.shadows },
-    { key: 'voiceTips', label: '小教练语音提示', type: 'toggle', value: state.settings.voiceTips !== false },
-    {
-      key: 'coachRate',
-      label: '小教练语速',
-      type: 'select',
-      value: String(state.settings.coachRate || 0.98),
-      options: [
-        ['0.85', '慢一点'],
-        ['0.98', '正常'],
-        ['1.12', '快一点'],
-      ],
-    },
-    { key: 'voiceCommands', label: '语音指令（唤醒词：小教练）', type: 'toggle', value: state.settings.voiceCommands !== false },
-    { key: 'showPerf', label: '显示性能面板（调试）', type: 'toggle', value: state.settings.showPerf === true },
     {
       key: 'countdown',
       label: '录制倒计时',
@@ -4440,7 +2928,7 @@ function renderSettings() {
 }
 
 function applySetting(key, rawValue) {
-  const numeric = ['speed', 'countdown', 'coachRate'].includes(key);
+  const numeric = ['speed', 'countdown'].includes(key);
   const value = numeric ? Number(rawValue) : rawValue;
   state.settings[key] = value;
   saveSettings();
@@ -4455,25 +2943,6 @@ function applySetting(key, rawValue) {
   } else if (key === 'shadows') {
     state.shadows = value;
     syncVisButtons();
-  } else if (key === 'autoplay') {
-    // 切到手动时，把已经排队的自动跳段取消掉
-    if (!value) {
-      clearTimeout(autoplayTimer);
-      autoplayTimer = 0;
-    }
-    syncAutoplayButton();
-  } else if (key === 'voiceTips') {
-    syncVisButtons();
-    if (!value) stopCoachVoice();
-  } else if (key === 'coachRate') {
-    speakText('用这个语速说话，听着还舒服吗');
-  } else if (key === 'voiceCommands') {
-    syncVoiceButton();
-    if (value) connectVoice();
-    else disableVoice();
-  } else if (key === 'showPerf') {
-    localStorage.setItem(PERF_KEY, value ? '1' : '0');
-    syncPerfHud();
   } else if (key === 'countdown') {
     $('countdown-select').value = String(value);
   } else if (key === 'dark') {
@@ -4526,12 +2995,6 @@ function bindEvents() {
     button.addEventListener('click', toggleTheme);
   });
 
-  $('voice-btn').addEventListener('click', () => {
-    const next = state.settings.voiceCommands === false;
-    applySetting('voiceCommands', next);
-    toast(next ? '语音助手已开启，说「小教练」试试' : '语音助手已关闭');
-  });
-
   $('rail-open').addEventListener('click', openRail);
   $('rail-close').addEventListener('click', closeRail);
   $('rail-scrim').addEventListener('click', closeRail);
@@ -4543,33 +3006,6 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && shell.classList.contains('is-rail-open')) closeRail();
-    const tag = (event.target?.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || event.target?.isContentEditable) return;
-    // 首页推荐轮播：左右方向键换一张
-    if (state.route === 'home' && recCards.length > 1) {
-      if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        holdRecAuto();
-        moveRec(1);
-        return;
-      }
-      if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        holdRecAuto();
-        moveRec(-1);
-        return;
-      }
-    }
-    // 课程大厅里左右方向键翻轮播
-    if (state.route !== 'classes' || state.category !== 'all') return;
-    if ($('class-arc')?.hidden) return;
-    if (event.key === 'ArrowRight') {
-      event.preventDefault();
-      moveArc(1);
-    } else if (event.key === 'ArrowLeft') {
-      event.preventDefault();
-      moveArc(-1);
-    }
   });
   window.addEventListener('resize', () => {
     syncClassesFoot();
@@ -4605,9 +3041,6 @@ function bindEvents() {
   });
 
   $('detail-back').addEventListener('click', () => navigate('#/classes'));
-  $('detail-delete').addEventListener('click', () => {
-    if (state.video) deleteVideo(state.video);
-  });
   $$('[data-arc-dir]').forEach((button) => {
     button.addEventListener('click', () => moveArc(Number(button.dataset.arcDir) || 1));
   });
@@ -4616,90 +3049,27 @@ function bindEvents() {
     if (state.route === 'classes' && state.category === 'all') startArc();
   });
 
-  // 3D 轮播：拖拽时卡片 1:1 跟手，松手按速度吸附到最近一档
+  // 扇形轮播：拖拽换卡（鼠标和触屏都走 pointer 事件；上下拖、左右拖都认）
   const arcStage = $('arc-stage');
-  let arcDrag = null;
-  let arcDragSample = 0;
-  let arcVel = 0;
-
+  let arcDragFrom = null;
   arcStage.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 && event.pointerType === 'mouse') return;
     stopArc();
-    arcDrag = { x: event.clientX, y: event.clientY, pos: state.arcPos, moved: false, t: performance.now() };
-    arcDragSample = state.arcPos;
-    arcVel = 0;
-    try {
-      arcStage.setPointerCapture?.(event.pointerId);
-    } catch {
-      /* 合成事件没有真实 pointerId，忽略即可 */
-    }
+    arcDragFrom = { x: event.clientX, y: event.clientY };
   });
-
-  arcStage.addEventListener('pointermove', (event) => {
-    if (!arcDrag) {
-      // 没在拖拽时，只更新一点视差
-      const rect = arcStage.getBoundingClientRect();
-      if (rect.width) setArcTilt(((event.clientX - rect.left) / rect.width - 0.5) * 2);
-      return;
-    }
-    const dx = event.clientX - arcDrag.x;
-    const dy = event.clientY - arcDrag.y;
-    if (!arcDrag.moved && Math.abs(dx) > 4 && Math.abs(dx) > Math.abs(dy)) {
-      arcDrag.moved = true;
-      arcStage.classList.add('is-dragging');
-    }
-    if (!arcDrag.moved) return;
-    const metrics = arcMetrics();
-    if (!metrics) return;
-    // 手指往左 = 下一张：位置增加
-    state.arcPos = arcDrag.pos - dx / metrics.spacing;
-    const now = performance.now();
-    const dt = now - arcDrag.t;
-    if (dt > 16) {
-      arcVel = (state.arcPos - arcDragSample) / dt;
-      arcDragSample = state.arcPos;
-      arcDrag.t = now;
-    }
-    updateArc();
-  });
-
-  const endArcDrag = () => {
-    if (!arcDrag) return;
-    const moved = arcDrag.moved;
-    const idle = performance.now() - arcDrag.t;
-    arcDrag = null;
-    arcStage.classList.remove('is-dragging');
-    if (!moved) return;
+  arcStage.addEventListener('pointerup', (event) => {
+    if (!arcDragFrom) return;
+    const dx = event.clientX - arcDragFrom.x;
+    const dy = event.clientY - arcDragFrom.y;
+    arcDragFrom = null;
+    const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+    if (Math.abs(delta) < 40) return;
     arcDragMovedAt = Date.now();
-    // 停手超过 120ms 就不算甩动，避免"轻轻一放飞三张"
-    const glide = idle < 120 ? arcVel * 150 : 0;
-    snapArc(glide);
-  };
-
-  arcStage.addEventListener('pointerup', endArcDrag);
-  arcStage.addEventListener('pointercancel', endArcDrag);
-  arcStage.addEventListener('pointerleave', () => {
-    if (arcDrag) endArcDrag();
-    setArcTilt(0);
+    // 卡片沿弧线上下排开，往上拖 = 下一张；往左拖也当下一张（与首页轮播一致）
+    moveArc(delta < 0 ? 1 : -1);
   });
-
-  // 滚轮也算翻页：竖向滚轮当成横向（这块区域本来就是横向轮播）
-  let arcWheelAccum = 0;
-  arcStage.addEventListener(
-    'wheel',
-    (event) => {
-      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-      if (Math.abs(delta) < 4) return;
-      event.preventDefault();
-      stopArc();
-      arcWheelAccum += delta;
-      if (Math.abs(arcWheelAccum) >= 60) {
-        moveArc(arcWheelAccum > 0 ? 1 : -1);
-        arcWheelAccum = 0;
-      }
-    },
-    { passive: false }
-  );
+  arcStage.addEventListener('pointerleave', () => {
+    arcDragFrom = null;
+  });
 
   $('detail-start').addEventListener('click', () => {
     if (!state.video) {
@@ -4729,16 +3099,6 @@ function bindEvents() {
     }
   });
   ['play', 'pause'].forEach((type) => teachVideo.addEventListener(type, updateTeachPlayButton));
-
-  // 竖屏素材（手机竖拍）在横屏舞台上用 cover 会裁掉上下半身，改成整幅显示
-  const teachPane = teachVideo.closest('.stage__pane');
-  const syncTeachAspect = () => {
-    if (!teachPane || !teachVideo.videoWidth) return;
-    const portrait = teachVideo.videoHeight > teachVideo.videoWidth * 1.05;
-    teachPane.classList.toggle('is-portrait', portrait);
-  };
-  ['loadedmetadata', 'resize'].forEach((type) => teachVideo.addEventListener(type, syncTeachAspect));
-  syncTeachAspect();
 
   const progress = $('teach-progress');
   progress.addEventListener('pointerdown', (event) => {
@@ -4802,18 +3162,6 @@ function bindEvents() {
     saveSettings();
     syncVisButtons();
   });
-  $('autoplay-toggle').addEventListener('click', () => {
-    const next = state.settings.autoplay === false;
-    applySetting('autoplay', next);
-    toast(next ? '自动播放：本段结束自动进入下一段' : '手动播放：本段结束停在原地等你切换');
-  });
-  $('voice-toggle').addEventListener('click', () => {
-    applySetting('voiceTips', !state.settings.voiceTips);
-    toast(state.settings.voiceTips ? '已开启语音提示' : '已关闭语音提示');
-  });
-  $('teach-video').addEventListener('play', startTeachFps);
-  $('teach-video').addEventListener('pause', stopTeachFps);
-  $('teach-video').addEventListener('ended', stopTeachFps);
   $('countdown-select').addEventListener('change', (event) => {
     state.settings.countdown = Number(event.target.value) || 0;
     saveSettings();
@@ -4841,12 +3189,60 @@ function bindEvents() {
     toast(added ? '已收藏该课程' : '已取消收藏');
   });
 
-  $('record-btn').addEventListener('click', () => {
-    if (state.recording) {
-      stopRecording();
+  $('record-btn').addEventListener('click', async () => {
+    if (!state.video) {
+      toast('请先选择一个教学视频', 'error');
       return;
     }
-    startRecording();
+    if (state.recording) {
+      live.sendRecordStop();
+      return;
+    }
+    if (countdownActive) return;
+
+    // 需求：点击开始录制后立即切换为左右分屏（左教学 / 右摄像头）
+    enterRecordingLayout();
+
+    if (!live.running) {
+      ensureLive();
+      return;
+    }
+
+    const seconds = Number($('countdown-select').value) || 0;
+    if (seconds > 0) {
+      countdownActive = true;
+      const overlay = $('countdown-overlay');
+      const num = $('countdown-num');
+      const label = $('record-btn').querySelector('span');
+      for (let left = seconds; left > 0 && live.running; left -= 1) {
+        overlay.hidden = false;
+        num.textContent = String(left);
+        label.textContent = `${left}s 后开始`;
+        await sleep(1000);
+      }
+      overlay.hidden = true;
+      label.textContent = state.recording ? '结束录制' : '开始录制';
+      countdownActive = false;
+      if (!live.running || state.recording) {
+        if (!state.recording) exitRecordingLayout();
+        return;
+      }
+    }
+
+    const segment = state.segments[state.current];
+    const startAt = segment ? segment.start : teachVideo.currentTime;
+    live.sendRecordStart({
+      video_id: state.video.id,
+      segment_index: state.current,
+      teach_time: Number(startAt.toFixed(3)),
+      teach_rate: Number(teachVideo.playbackRate.toFixed(3)),
+      title: `${state.video.title} · 片段 ${state.current + 1}`,
+    });
+    if (segment) {
+      teachVideo.currentTime = segment.start;
+      updateSegProgress();
+      teachVideo.play().catch(() => {});
+    }
   });
 
   $('refresh-sessions').addEventListener('click', () => refreshSessions(false));
@@ -4871,9 +3267,8 @@ function bindEvents() {
       syncDemoReplay();
       return;
     }
-    // 逐帧回放（真实录制）：播放器自己驱动进度和图标
-    player.toggle();
-    setPlayIcon(player.playing);
+    // 逐帧回放（真实录制）：交给 ReplayPlayer 自己的 click 监听处理。
+    // 这里不能再调 player.toggle()——两处监听会各触发一次，播放后立刻又被暂停。
   });
   $('replay-seek').addEventListener('input', (event) => {
     if (!activeDemoSession) return;
@@ -5012,6 +3407,7 @@ function bindEvents() {
   });
   const recStage = $('home-carousel-track');
   const recBox = $('home-carousel');
+  let recDragFrom = null;
   // 悬停整个轮播（含两侧箭头）都暂停，指针在箭头上时也不能继续自动翻页
   recBox.addEventListener('pointerenter', stopRecAuto);
   recBox.addEventListener('pointerleave', () => {
@@ -5019,51 +3415,20 @@ function bindEvents() {
   });
   recStage.addEventListener('pointerdown', (event) => {
     holdRecAuto();
-    recVel = 0;
-    recLastMove = performance.now();
-    recDrag = { x: event.clientX, pos: recPos };
-    recStage.classList.add('is-dragging');
-    try {
-      recStage.setPointerCapture?.(event.pointerId);
-    } catch {
-      /* 合成事件没有真实 pointerId */
-    }
+    recDragFrom = { x: event.clientX, y: event.clientY };
   });
-  recStage.addEventListener('pointermove', (event) => {
-    if (!recDrag) return;
-    const dx = event.clientX - recDrag.x;
-    if (Math.abs(dx) > 3) recDragMovedAt = Date.now();
-    const m = recMetrics();
-    const next = recDrag.pos - dx / Math.max(1, m.spacing);
-    const now = performance.now();
-    const dt = Math.max(1, now - recLastMove);
-    recVel = (next - recPos) / dt;
-    recLastMove = now;
-    recPos = next;
-    updateRec();
+  recStage.addEventListener('pointerup', (event) => {
+    if (!recDragFrom) return;
+    const dx = event.clientX - recDragFrom.x;
+    recDragFrom = null;
+    // 横向轮播只认左右拖：往左拖 = 下一张
+    if (Math.abs(dx) < 40) return;
+    recDragMovedAt = Date.now();
+    moveRec(dx < 0 ? 1 : -1);
   });
-  const endRecDrag = () => {
-    if (!recDrag) return;
-    recDrag = null;
-    recStage.classList.remove('is-dragging');
-    // 停手超过 120ms 就不算甩动；系数压在 40，正常拖一张不会多飞一张
-    snapRec(performance.now() - recLastMove < 120 ? recVel * 40 : 0);
-  };
-  recStage.addEventListener('pointerup', endRecDrag);
-  recStage.addEventListener('pointercancel', endRecDrag);
-  recStage.addEventListener('pointerleave', endRecDrag);
-  recStage.addEventListener(
-    'wheel',
-    (event) => {
-      if (!recCards.length) return;
-      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-      event.preventDefault();
-      holdRecAuto();
-      recVel = 0;
-      moveRec(event.deltaY > 0 ? 1 : -1);
-    },
-    { passive: false }
-  );
+  recStage.addEventListener('pointerleave', () => {
+    recDragFrom = null;
+  });
 
   // 轮播 / 胶片条左右翻页
   $$('.filmstrip').forEach((container) => {
@@ -5106,61 +3471,15 @@ function syncVisButtons() {
   const shadowBtn = $('shadow-toggle');
   shadowBtn.classList.toggle('is-on', state.shadows);
   shadowBtn.setAttribute('aria-pressed', String(state.shadows));
-
-  const voiceBtn = $('voice-toggle');
-  const voiceOn = state.settings.voiceTips !== false;
-  voiceBtn.classList.toggle('is-on', voiceOn);
-  voiceBtn.setAttribute('aria-pressed', String(voiceOn));
-
-  syncAutoplayButton();
-}
-
-/** 自动/手动播放按钮：文字与高亮都跟着设置走 */
-function syncAutoplayButton() {
-  const btn = $('autoplay-toggle');
-  if (!btn) return;
-  const on = state.settings.autoplay !== false;
-  btn.classList.toggle('is-on', on);
-  btn.textContent = on ? '自动播放' : '手动播放';
-  btn.setAttribute('aria-pressed', String(on));
-  btn.title = on
-    ? '本段播完自动进入下一段，点击改成手动'
-    : '本段播完停在原地等你切换，点击改成自动';
 }
 
 /* ------------------------------------------------------------------ 启动 */
-
-/**
- * 启动时问一次后端"内置课程导入了没有"。
- *
- * backend/data 不进 git，所以别人 clone 下来时 js/catalog.js 里写死的 backendId
- * 全都不存在：内置课程会静默退回本地静态播放——没有教学骨架、没有人物阴影、
- * 回放的跟随度也算不出来，看起来就像"骨骼识别坏了"。这里把它说出来。
- */
-async function checkBackendSetup() {
-  try {
-    const res = await fetch(apiUrl('/api/health'));
-    if (!res.ok) return;
-    const health = await res.json();
-    const missing = health?.builtin?.missing || [];
-    if (!missing.length) return;
-    const pose = health?.pose || {};
-    const detail = pose.error ? `；姿态后端：${pose.error}` : '';
-    toast(
-      `内置课程还没导入后端（${missing.length} 个），跟练时没有教学骨架。在项目目录运行 python backend/import_builtin.py 后刷新页面${detail}`,
-      'error'
-    );
-  } catch {
-    /* 后端没起来时 connectVoice 会自己提示，这里不重复 */
-  }
-}
 
 function init() {
   applyTheme(localStorage.getItem('danceplus_theme') || 'light');
   initRail();
   bindEvents();
   bindDockMovement();
-  bindDockMenus();
   renderCategories();
 
   // 应用本机保存的个性化设置
@@ -5179,15 +3498,11 @@ function init() {
   renderFilmstrip();
   renderErrorRibbon(null);
   setConn(false, '未连接');
-  initPerfHud();
-  connectVoice();
-  syncVoiceButton();
 
   applyRoute();
-  loadLibrary().then(sendVoiceTitles, sendVoiceTitles);
+  loadLibrary();
   hydrateLocalCourses();
   refreshSessions(false);
-  checkBackendSetup();
   requestAnimationFrame(overlayLoop);
 
   // 兜底：即使路由回调没被触发（内嵌预览等环境），进入页也一定在 3s 后自动进场

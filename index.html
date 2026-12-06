@@ -10,7 +10,7 @@
   <!-- 封面图预加载：进入页面即解码，避免淡入时出现空白帧 -->
   <link rel="preload" as="image" href="assets/media/chinese-cover.jpg" />
   <link rel="preload" as="image" href="assets/media/ballet-cover.jpg" />
-  <link rel="stylesheet" href="css/style.css?v=20261116z" />
+  <link rel="stylesheet" href="css/style.css?v=20261206b" />
 </head>
 <body>
 
@@ -143,9 +143,6 @@
         <a href="#/about" data-nav="about">About US</a>
       </nav>
       <div class="topbar__tools">
-        <button class="icon-btn voice-btn" id="voice-btn" type="button" aria-label="语音助手" aria-pressed="false" title="语音助手">
-          <svg><use href="#i-mic"/></svg>
-        </button>
         <button class="status-pill" id="conn-badge" type="button" title="实时链路状态">
           <i class="dot"></i><span>未连接</span>
         </button>
@@ -220,9 +217,11 @@
           </aside>
 
           <div class="classes__stage">
-            <img class="classes__bg" id="classes-bg" alt=""
+            <!-- 背景跟随扇形轮播：两层图片轮换做交叉淡入，切换时不会闪白 -->
+            <img class="classes__bg is-on" id="classes-bg" alt=""
               src="https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt=bright%20minimal%20dance%20studio%20interior%20with%20wooden%20floor%20and%20large%20mirrors%2C%20soft%20daylight%2C%20empty%20room%2C%20architectural%20photography&image_size=landscape_16_9"
               loading="lazy" />
+            <img class="classes__bg classes__bg--alt" id="classes-bg-alt" alt="" aria-hidden="true" />
             <div class="classes__wash" aria-hidden="true"></div>
             <div class="classes__hint">
               <p class="eyebrow">TODAY&rsquo;S STUDIO</p>
@@ -278,15 +277,6 @@
             <h3 id="detail-title">尚未选择课程</h3>
             <p class="detail__desc" id="detail-desc">从课程大厅挑选一个教学视频，即可查看课程时长、片段划分与骨架分析状态。</p>
             <ul class="detail__facts" id="detail-facts"></ul>
-
-            <!-- 素材管理：仅上传的视频可删，内置课程/本地静态素材隐藏这一行 -->
-            <div class="detail__manage" id="detail-manage" hidden>
-              <button class="btn btn--ghost btn--sm btn--danger" id="detail-delete" type="button">
-                <svg><use href="#i-trash"/></svg>
-                删除素材
-              </button>
-              <span class="detail__manage-hint">视频、切片、骨架与轮廓数据会一起删除，练习回放不受影响</span>
-            </div>
           </div>
 
           <div class="detail__actions">
@@ -303,8 +293,6 @@
             <div class="stage__pane stage__pane--teach">
               <video id="teach-video" class="teach-video" playsinline preload="metadata"></video>
               <canvas id="teach-overlay" class="teach-overlay"></canvas>
-              <div class="overlap-badge" id="overlap-badge" hidden>重合 --%</div>
-              <div class="coach-tip" id="coach-tip" hidden></div>
 
               <div class="stage__top">
                 <button class="glass-btn" id="learn-back" type="button" aria-label="返回">
@@ -356,59 +344,42 @@
 
           <!-- 操作框属于整个舞台，而非左侧教学窗格 -->
           <div class="stage__dock" id="stage-dock">
-            <!-- 细进度条 + 两侧时间：只占一行，压在画面下沿，尽量不挡动作 -->
-            <div class="dock-progress">
-              <span class="dock-clock" id="seg-time">00:00 / 00:07</span>
-              <div class="timeline" id="teach-progress" role="slider" tabindex="0"
-                   aria-label="当前片段进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                <div class="timeline__fill" id="teach-progress-fill"></div>
-                <span class="timeline__dot" id="teach-progress-dot"></span>
-              </div>
-              <span class="dock-seg" id="seg-indicator">-- / --</span>
+            <div class="timeline" id="teach-progress" role="slider" tabindex="0"
+                 aria-label="当前片段进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="timeline__fill" id="teach-progress-fill"></div>
+              <span class="timeline__dot" id="teach-progress-dot"></span>
             </div>
 
             <div class="dock-row">
               <button class="circle-btn" id="teach-play-toggle" type="button" aria-label="播放或暂停">❚❚</button>
-              <button class="chip dock-chip" id="dock-films" type="button"
-                      aria-expanded="false" aria-controls="learn-carousel">片段</button>
-              <button class="chip dock-chip" id="dock-more" type="button"
-                      aria-expanded="false" aria-controls="dock-pop">
-                <svg class="dock-chip__icon"><use href="#i-spark"/></svg>设置
-              </button>
+              <span class="dock-time" id="seg-time">00:00 / 00:07</span>
+              <span class="dock-seg" id="seg-indicator">-- / --</span>
 
-              <!-- 次要开关收进弹层，默认不占画面 -->
-              <div class="dock-pop" id="dock-pop" hidden>
-                <div class="dock-pop__row">
-                  <label class="dock-field">倍速
-                    <select class="mini-select" id="speed-select" title="教学视频播放速度">
-                      <option value="0.75">0.75x</option>
-                      <option value="0.9">0.9x</option>
-                      <option value="1" selected>1.0x</option>
-                      <option value="1.25">1.25x</option>
-                      <option value="1.5">1.5x</option>
-                    </select>
-                  </label>
-                  <label class="dock-field">倒计时
-                    <select class="mini-select" id="countdown-select" title="开始录制前的准备时间">
-                      <option value="0">不等待</option>
-                      <option value="3" selected>3 秒</option>
-                      <option value="5">5 秒</option>
-                      <option value="10">10 秒</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="dock-pop__chips">
-                  <button class="chip is-on" id="skeleton-toggle" type="button">骨架</button>
-                  <button class="chip is-on" id="shadow-toggle" type="button">阴影</button>
-                  <button class="chip is-on" id="autoplay-toggle" type="button"
-                          title="本段播完后自动进入下一段，点击改成手动">自动播放</button>
-                  <button class="chip is-on" id="voice-toggle" type="button">语音</button>
-                  <label class="chip-check"><input type="checkbox" id="compare-toggle" checked /><span>对比轮廓</span></label>
-                </div>
-              </div>
+              <label class="dock-field">倍速
+                <select class="mini-select" id="speed-select" title="教学视频播放速度">
+                  <option value="0.75">0.75x</option>
+                  <option value="0.9">0.9x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                </select>
+              </label>
+
+              <button class="chip is-on" id="skeleton-toggle" type="button">骨架</button>
+              <button class="chip is-on" id="shadow-toggle" type="button">阴影</button>
+              <label class="chip-check"><input type="checkbox" id="compare-toggle" checked /><span>对比轮廓</span></label>
+
+              <label class="dock-field">倒计时
+                <select class="mini-select" id="countdown-select" title="开始录制前的准备时间">
+                  <option value="0">不等待</option>
+                  <option value="3" selected>3 秒</option>
+                  <option value="5">5 秒</option>
+                  <option value="10">10 秒</option>
+                </select>
+              </label>
             </div>
 
-            <div class="filmstrip" id="learn-carousel" hidden>
+            <div class="filmstrip" id="learn-carousel">
               <button class="filmstrip__nav" type="button" data-dir="-1" aria-label="向左">
                 <svg><use href="#i-left"/></svg>
               </button>
@@ -610,8 +581,8 @@
 
             <div class="replay-meta">
               <div class="error-legend">
-                <span><i class="ok"></i>跟随良好 ≥70%</span>
-                <span><i class="bad"></i>需要纠正 &lt;70%</span>
+                <span><i class="ok"></i>跟随良好</span>
+                <span><i class="bad"></i>需要纠正</span>
               </div>
               <b id="match-score">--</b>
             </div>
@@ -691,18 +662,8 @@
   </div>
 </div>
 
-<div class="perf-hud" id="perf-hud" hidden>
-  <b>性能</b>
-  <span id="perf-teach">教学 -- fps</span>
-  <span id="perf-live">接收 -- fps · 推理 --ms</span>
-  <span id="perf-stage">解码 -- · 骨架 -- · 掩码 -- ms</span>
-  <span id="perf-hud-note">抓帧→回显 --ms · 相机 --ms</span>
-  <span id="perf-drop">丢帧 --/s</span>
-  <span id="perf-replay">回放 -- fps</span>
-</div>
-
 <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
-<script type="module" src="js/app.js?v=20261118a"></script>
+<script type="module" src="js/app.js?v=20261206b"></script>
 </body>
 </html>

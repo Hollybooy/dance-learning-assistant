@@ -33,7 +33,7 @@ TRIPLES: Sequence[Tuple[int, int, int]] = (
     (11, 12, 23), (12, 11, 24),      # 肩线与髋线的夹角
 )
 TOLERANCE_DEG = 60.0    # 平均角差多少度给 0 分
-GOOD_RATIO = 0.7        # ≥ 70% 记为「跟随良好」
+GOOD_RATIO = 0.9        # ≥ 90% 记为「跟随良好」（与前端 FOLLOW_GOOD_RATIO 保持一致）
 BUCKETS = 60            # 分段条的格子数
 ALIGN_STEP = 0.25       # 对齐采样间隔（秒）
 ALIGN_WINDOW = 25.0     # DTW 允许的最大时间漂移（秒）

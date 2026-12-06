@@ -58,6 +58,8 @@ class PoseEngine:
             max_workers=1, thread_name_prefix=name, initializer=_boost_worker_thread
         )
         self._timestamp_ms = 0
+        # 右侧补边后，真实画面宽度占整幅的比例（1.0 表示没有补边）
+        self._pad_ratio = 1.0
 
     # ---------- 内部 ----------
 
@@ -116,6 +118,10 @@ class PoseEngine:
             return None
         raw = masks[0].numpy_view()
         binary = (raw[..., 0] > 0.5).astype(np.uint8) * 255
+        if self._pad_ratio < 1.0:
+            # 掩码是按补边后的画面算的，先切掉右侧那几列黑边再缩放
+            keep = max(1, int(round(binary.shape[1] * self._pad_ratio)))
+            binary = binary[:, :keep]
         resized = cv2.resize(binary, (self.MASK_SIZE, self.MASK_SIZE), interpolation=cv2.INTER_AREA)
         rgba = np.empty((self.MASK_SIZE, self.MASK_SIZE, 4), dtype=np.uint8)
         rgba[..., 0:3] = 255
@@ -137,7 +143,19 @@ class PoseEngine:
     def _detect(self, frame_bgr: np.ndarray):
         """执行一次推理，返回 (landmarks, result)。"""
         pose = self._ensure_model()
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        height, width = frame_bgr.shape[:2]
+        # MediaPipe 的 ImageFrame 要求行字节 4 字节对齐。宽度×3 不能被 4 整除时
+        # （674 / 854 / 641 / 630…），带分割输出的推理会在掩码回投影阶段触发原生
+        # 断言 `image_frame.cc:415 Check failed: 1 == ChannelSize() (1 vs. 4)`，
+        # 直接把整个进程干掉（不是 Python 异常，捕获不到）。右侧补 1~3 列黑边到
+        # 4 的倍数即可，归一化坐标再按真实宽度还原，误差 < 0.5% 像素。
+        pad = (-width) % 4
+        self._pad_ratio = width / (width + pad) if pad else 1.0
+        if pad:
+            frame_bgr = cv2.copyMakeBorder(
+                frame_bgr, 0, 0, 0, pad, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+            )
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
         rgb.flags.writeable = False
 
         if self._impl == "solutions":
@@ -151,6 +169,11 @@ class PoseEngine:
             self._timestamp_ms = now_ms if now_ms > self._timestamp_ms else self._timestamp_ms + 1
             result = pose.detect_for_video(image, self._timestamp_ms)
             landmarks = result.pose_landmarks[0] if result.pose_landmarks else None
+        if pad and landmarks:
+            # 把补边后的归一化 x 还原到真实画面宽度
+            ratio = self._pad_ratio
+            for lm in landmarks:
+                lm.x *= ratio
         return landmarks, result
 
     def estimate_sync(self, frame_bgr: np.ndarray) -> Optional[List[List[float]]]:

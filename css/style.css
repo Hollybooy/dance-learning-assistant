@@ -399,8 +399,11 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
    ========================================================================== */
 
 .shell {
+  /* 左栏宽度只在这里定义一次：首页的 .rail、课程页的 .cat-rail 都取它，
+     这样两个页面的左栏永远同宽，断点调整也不会走偏 */
+  --rail-w: 282px;
   display: grid;
-  grid-template-columns: 282px minmax(0, 1fr);
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
   gap: 14px;
   height: 100svh;
   padding: 14px;
@@ -445,7 +448,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     left: 14px;
     top: 14px;
     bottom: 14px;
-    width: 282px;
+    width: var(--rail-w);
     max-width: calc(100vw - 28px);
     opacity: 0;
     visibility: hidden;
@@ -459,6 +462,20 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     transform: none;
   }
   body.is-classes .rail__close { display: inline-grid; }
+  /* 分类面板按首页左导航的槽位摆放：同样 left/top/bottom 14px、同样 282px 宽，
+     区别只是画在页面上方（fixed）——主区因此能从 14px 起排，舞台右边缘与顶栏按钮齐平 */
+  body.is-classes .main { padding: 0 18px 0 0; }
+  body.is-classes .cat-rail {
+    position: fixed;
+    left: 14px;
+    top: 14px;
+    bottom: 14px;
+    z-index: 88;
+    width: var(--rail-w);
+    padding: 24px 20px 0;
+  }
+  /* 面板脱离文档流后，舞台要显式占第二列，否则会被排进空出来的第一列 */
+  body.is-classes .classes__stage { grid-column: 2; }
   body.is-classes .rail-scrim {
     display: block;
     position: fixed;
@@ -488,20 +505,12 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .rail-item__head .chev { width: 17px; height: 17px; opacity: 0.55; transition: transform 0.25s var(--ease); }
 .rail-item.is-open .chev { transform: rotate(180deg); }
 .rail-item__body {
-  display: flex;
+  display: none;
   flex-direction: column;
   gap: 2px;
-  padding: 0 4px;
-  max-height: 0;
-  opacity: 0;
-  overflow: hidden;
-  transition: max-height 0.26s var(--ease), padding 0.26s var(--ease), opacity 0.18s ease;
-}
-.rail-item.is-open > .rail-item__body {
-  max-height: none;
   padding: 6px 4px 10px;
-  opacity: 1;
 }
+.rail-item.is-open > .rail-item__body { display: flex; }
 
 .rail-row {
   display: flex;
@@ -589,31 +598,6 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .topnav a.is-active::after { transform: scaleX(1); }
 
 .topbar__tools { display: flex; align-items: center; gap: 8px; margin-left: 22px; }
-
-.voice-btn { position: relative; flex: 0 0 auto; }
-.voice-btn[aria-pressed='false'] { opacity: 0.55; }
-.voice-btn.is-live {
-  color: var(--brand);
-  background: var(--brand-soft);
-  border-color: rgba(29, 181, 107, 0.42);
-}
-.voice-btn.is-live::after {
-  content: '';
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--brand-2);
-  box-shadow: 0 0 0 0 rgba(29, 181, 107, 0.5);
-  animation: voice-pulse 1.8s ease-out infinite;
-}
-@keyframes voice-pulse {
-  0% { box-shadow: 0 0 0 0 rgba(29, 181, 107, 0.45); }
-  70% { box-shadow: 0 0 0 7px rgba(29, 181, 107, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(29, 181, 107, 0); }
-}
 
 .status-pill {
   display: inline-flex;
@@ -754,45 +738,6 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .rec-stage .vcard__img { transition: transform 0.6s var(--ease); }
 .rec-stage .vcard:hover .vcard__img { transform: scale(1.045); }
 .rec-stage .vcard.is-offstage { pointer-events: none; }
-
-/* 首页推荐：3D coverflow —— 卡片按档位前后错开、绕 Y 轴略有转角；
-   拖拽期间关掉过渡让卡片 1:1 跟手，松手后再滑到最近的档位。
-   回放页的胶片条同样带 .rec-stage，所以这里用 #home-carousel-track 限定范围。 */
-#home-carousel-track {
-  perspective: 1500px;
-  perspective-origin: 50% 46%;
-  cursor: grab;
-}
-#home-carousel-track.is-dragging { cursor: grabbing; }
-#home-carousel-track .vcard {
-  transform: translate(-50%, -50%) translate3d(var(--tx, 0px), var(--ty, 0px), var(--tz, 0px))
-    rotateY(var(--ry, 0deg)) rotateZ(var(--rz, 0deg)) scale(var(--s, 1));
-  transform-style: preserve-3d;
-  backface-visibility: hidden;
-  transition: transform 0.72s cubic-bezier(0.19, 0.72, 0.13, 1), opacity 0.5s var(--ease),
-    box-shadow 0.35s var(--ease);
-}
-#home-carousel-track.is-dragging .vcard { transition: none; }
-#home-carousel-track .vcard:hover {
-  transform: translate(-50%, -50%) translate3d(var(--tx, 0px), var(--ty, 0px), var(--tz, 0px))
-    rotateY(var(--ry, 0deg)) rotateZ(var(--rz, 0deg)) scale(var(--s, 1));
-}
-/* 中间那张卡缓慢掠过一道高光，静止时也有"在呼吸"的感觉 */
-#home-carousel-track .vcard.is-center::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  border-radius: inherit;
-  pointer-events: none;
-  background: linear-gradient(100deg, transparent 18%, rgba(255, 255, 255, 0.26) 46%, transparent 72%);
-  background-size: 260% 100%;
-  animation: arcShine 7s ease-in-out infinite;
-}
-#home-carousel-track .vcard.is-center { box-shadow: 0 18px 38px rgba(0, 0, 0, 0.28); }
-/* 软件渲染：过渡缩短、省掉掠光，避免掉帧 */
-html.is-lowgpu #home-carousel-track .vcard { transition-duration: 0.5s; }
-html.is-lowgpu #home-carousel-track .vcard.is-center::after { display: none; }
 
 .rec-skeleton {
   position: absolute;
@@ -1038,11 +983,11 @@ body.is-home .home-dock { display: block; }
 
 .classes {
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr);
-  gap: 16px;
+  /* 与首页同一套度量：左栏 282px（和 .rail 等宽）、栏距 32px（外壳 14 + 主区 18），
+     右边缘落在主区内容边界上——也就是顶栏最右那颗按钮的右边缘 */
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  gap: 32px;
   height: 100%;
-  max-width: 1320px;
-  margin: 0 auto;
 }
 #view-classes.is-active,
 #view-class.is-active { height: 100%; }
@@ -1064,9 +1009,9 @@ body.is-home .home-dock { display: block; }
 }
 .cat-rail::-webkit-scrollbar { width: 0; height: 0; display: none; }
 .cat-rail h3 { font-size: 20px; font-weight: 700; padding: 0 6px 6px; letter-spacing: -0.02em; }
-.cat-list { display: flex; flex-direction: column; gap: 4px; }
+.cat-list { display: flex; flex-direction: column; gap: 6px; }
 .cat {
-  padding: 13px 16px;
+  padding: 15px 18px;
   border-radius: 14px;
   background: var(--surface-2);
   font-size: 14px;
@@ -1121,13 +1066,27 @@ body.is-home .home-dock { display: block; }
   background: #dfe4da;
   box-shadow: var(--shadow-md);
 }
-.classes__bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+/* 背景层：两张同尺寸图片轮换，切换轮播时交叉淡入；cover 等比铺满——
+   不拉伸、不裁变形、不露边，图片本身保持原样（不加模糊/缩放） */
+.classes__bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.7s ease;
+  will-change: opacity;
+}
+.classes__bg.is-on { opacity: 1; }
+/* 背景现在是每节课自己的封面，明暗不确定，所以遮罩从「浅色冲淡」改成「深色压暗」：
+   左侧压得重（标题/说明都是白字），向右逐渐放开，让扇形卡片那一侧仍能看清图 */
 .classes__wash {
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(100deg, rgba(244, 242, 236, 0.9) 0%, rgba(244, 242, 236, 0.34) 42%, rgba(244, 242, 236, 0.02) 72%),
-    linear-gradient(to top, rgba(16, 26, 20, 0.62) 0%, rgba(16, 26, 20, 0.06) 48%, rgba(16, 26, 20, 0) 100%);
+    linear-gradient(100deg, rgba(9, 17, 13, 0.76) 0%, rgba(9, 17, 13, 0.5) 34%, rgba(9, 17, 13, 0.14) 68%, rgba(9, 17, 13, 0.02) 92%),
+    linear-gradient(to top, rgba(9, 17, 13, 0.68) 0%, rgba(9, 17, 13, 0.14) 46%, rgba(9, 17, 13, 0) 100%);
 }
 .classes__hint {
   position: absolute;
@@ -1137,6 +1096,9 @@ body.is-home .home-dock { display: block; }
   color: #fff;
 }
 .classes__hint .eyebrow { color: rgba(255, 255, 255, 0.72); }
+/* 背景改成清晰原图后，标题直接压在照片上：加一层很散的暗投影，比继续加深遮罩更不伤图 */
+.classes__hint h2,
+.classes__hint p { text-shadow: 0 2px 20px rgba(6, 12, 9, 0.55), 0 1px 3px rgba(6, 12, 9, 0.3); }
 .classes__hint h2 { font-size: clamp(24px, 2.6vw, 34px); letter-spacing: -0.03em; line-height: 1.15; }
 .classes__hint p { margin-top: 10px; font-size: 13px; color: rgba(255, 255, 255, 0.78); line-height: 1.6; }
 
@@ -1226,46 +1188,22 @@ body.is-home .home-dock { display: block; }
 
 .detail {
   display: grid;
-  /* 视频列由原始宽高比决定宽度，右侧信息列只收缩到可读下限，避免缩放时互相挤压 */
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 520px);
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
   gap: 18px;
-  width: min(1180px, 100%);
+  max-width: 1180px;
   height: 100%;
-  min-width: 0;
   margin: 0 auto;
-  justify-content: center;
 }
 .detail__cover {
   position: relative;
-  aspect-ratio: var(--media-ratio, 9 / 16);
-  width: 100%;
-  height: auto;
-  max-width: 100%;
-  max-height: 100%;
-  min-width: 0;
-  justify-self: center;
+  min-height: 0;
   border-radius: var(--radius-xl);
   overflow: hidden;
   background: linear-gradient(150deg, #d5e6d6, #8fb79a);
   box-shadow: var(--shadow-lg);
 }
-/* 竖屏：高度撑满，宽度由比例反推；横屏：宽度撑满，高度由比例反推 */
-.detail__cover.is-portrait {
-  width: auto;
-  height: 100%;
-}
-.detail__cover.is-landscape {
-  width: 100%;
-  height: auto;
-}
-.detail__cover img {
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-  object-fit: contain;
-  display: block;
-}
+.detail__cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .detail__cover::after {
   content: '';
   position: absolute;
@@ -1305,16 +1243,9 @@ body.is-home .home-dock { display: block; }
   border: 1px solid var(--line);
   box-shadow: var(--shadow-sm);
   overflow-y: auto;
-  min-width: 0;
 }
 .detail__panel h2 { font-size: 26px; letter-spacing: -0.02em; font-weight: 700; }
-.detail__panel h3 {
-  margin-top: 16px;
-  font-size: 19px;
-  font-weight: 600;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
+.detail__panel h3 { margin-top: 16px; font-size: 19px; font-weight: 600; line-height: 1.35; }
 .detail__desc { margin-top: 14px; font-size: 14px; line-height: 1.8; color: var(--muted); }
 .detail__facts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
 .detail__facts li {
@@ -1326,22 +1257,6 @@ body.is-home .home-dock { display: block; }
 }
 .detail__actions { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .detail__actions .btn { height: 58px; font-size: 15px; }
-
-/* 素材管理：虚线分隔，只对上传素材显示 */
-.detail__manage {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 18px;
-  padding-top: 16px;
-  border-top: 1px dashed var(--line);
-}
-.detail__manage[hidden] { display: none; }
-.detail__manage-hint { font-size: 11px; line-height: 1.5; color: var(--muted); }
-.btn--danger { color: var(--coral); border-color: rgba(244, 87, 63, 0.42); }
-.btn--danger:hover { background: rgba(244, 87, 63, 0.08); border-color: var(--coral); }
-.btn--danger svg { width: 15px; height: 15px; fill: currentColor; }
 
 /* ==========================================================================
    跟练舞台
@@ -1368,60 +1283,6 @@ body.is-home .home-dock { display: block; }
 }
 .teach-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .teach-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-
-/* 教学轮廓与你的轮廓的重合度（IoU），只在校准到同一人体尺度后显示 */
-.overlap-badge {
-  position: absolute;
-  left: 16px;
-  bottom: 16px;
-  z-index: 6;
-  padding: 7px 13px;
-  border-radius: 999px;
-  background: rgba(12, 20, 16, 0.5);
-  border: 1px solid rgba(124, 240, 176, 0.42);
-  backdrop-filter: blur(12px);
-  color: #d8ffe9;
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  font-variant-numeric: tabular-nums;
-  pointer-events: none;
-}
-
-/* 小教练提示：按部位给出方向性建议，出现在教学画面底部中间 */
-.coach-tip {
-  position: absolute;
-  left: 50%;
-  bottom: 18px;
-  transform: translate(-50%, 8px);
-  z-index: 7;
-  max-width: min(78%, 420px);
-  padding: 9px 16px;
-  border-radius: 999px;
-  background: rgba(10, 26, 19, 0.82);
-  border: 1px solid rgba(124, 240, 176, 0.55);
-  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(14px);
-  color: #eafff4;
-  font-size: 13px;
-  line-height: 1.35;
-  text-align: center;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity .22s ease, transform .22s ease;
-}
-.coach-tip.is-show { opacity: 1; transform: translate(-50%, 0); }
-.coach-tip::before {
-  content: '小教练';
-  display: inline-block;
-  margin-right: 7px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: rgba(124, 240, 176, 0.18);
-  color: #7cf0b0;
-  font-size: 10px;
-  letter-spacing: .06em;
-  vertical-align: 1px;
-}
 
 .stage__top {
   position: absolute;
@@ -1478,30 +1339,6 @@ body.is-home .home-dock { display: block; }
   font-size: 11px;
   white-space: nowrap;
 }
-
-/* 性能面板：只用于定位卡顿，不拦截任何交互 */
-.perf-hud {
-  position: fixed;
-  top: 78px;
-  right: 18px;
-  z-index: 95;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 168px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: rgba(8, 14, 11, 0.72);
-  border: 1px solid rgba(124, 240, 176, 0.32);
-  backdrop-filter: blur(12px);
-  color: #d8ffe9;
-  font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  pointer-events: none;
-}
-.perf-hud[hidden] { display: none; }
-.perf-hud b { color: #7cf0b0; font-size: 10px; letter-spacing: 0.08em; }
-.perf-hud span { white-space: nowrap; }
 
 .stage__arrow {
   position: absolute;
@@ -1814,12 +1651,6 @@ body.is-home .home-dock { display: block; }
   flex-shrink: 0;
 }
 .history-row__body { flex: 1; min-width: 0; }
-/* 0 帧的会话（按下录制就断开）没有缩略图，占位保持行高一致 */
-.history-row__thumb--empty {
-  display: block;
-  background: repeating-linear-gradient(135deg, var(--sage-deep) 0 6px, transparent 6px 12px);
-  opacity: 0.5;
-}
 .history-row__body b {
   display: block;
   font-size: 13px;
@@ -1944,20 +1775,20 @@ body.is-home .home-dock { display: block; }
   overflow: hidden;
   background: #070a0d;
 }
-/* 暂停时控制条盖住画面底部，靠下方 is-idle 的自动淡出解决，画面本身始终吃满舞台 */
 .replay.is-split .replay__lane { border-radius: 18px; }
 
-/* 回放画面：占满整个舞台（等比缩放，留黑边），不再按录制分辨率原样摆一个"小窗口"。
-   录制分辨率只有 480 长边，放大后略有柔化，但看得清动作远比像素锐利重要。
-   暂停时控制条会挡住腿，所以舞台的可用高度从 --replay-dock-h 里减掉；
-   播放中控制条会自己淡出，画面立刻恢复满屏。 */
+/* 录制帧画布：铺满整个舞台。帧是 4:3、舞台是宽屏，用 contain 按比例放到最大
+   （高度撑满、左右留极窄的黑边），不裁掉头顶和脚下，也不拉伸变形。 */
 #replay-canvas {
   position: absolute;
   inset: 0;
+  margin: auto;
   width: 100%;
   height: 100%;
   object-fit: contain;
+  object-position: 50% 50%;
   display: block;
+  background: #070a0d;
 }
 
 /* 当前片段标签：跟着画面走，全屏时也一直在 */
@@ -2126,8 +1957,8 @@ body.is-home .home-dock { display: block; }
   box-shadow: var(--shadow-md);
   backdrop-filter: none;
 }
-/* 鼠标静止 2.4s：控件淡出，把整块画面还给视频（播放中和暂停都生效，动鼠标立刻回来） */
-.replay.is-cinema.is-idle .replay__dock {
+/* 播放中且鼠标静止 2.4s：控件淡出，把整块画面还给视频 */
+.replay.is-cinema.is-playing.is-idle .replay__dock {
   opacity: 0;
   transform: translateY(20px);
   pointer-events: none;
@@ -2160,8 +1991,6 @@ body.is-home .home-dock { display: block; }
   background: var(--brand-2);
   transition: background-color 0.2s, transform 0.18s var(--ease);
 }
-/* 重合度 ≥ 90% 绿、其余红（阈值见 js/app.js FOLLOW_GOOD_RATIO） */
-.ribbon-cell.is-good { background: var(--brand-2); }
 .ribbon-cell.is-bad { background: var(--coral); }
 .ribbon-cell.is-idle { background: var(--sage-deep); }
 /* 当前所在片段：整块加一圈描边，一眼看出播到第几段 */
@@ -2187,8 +2016,6 @@ body.is-home .home-dock { display: block; }
 .error-legend i.ok { background: var(--brand-2); }
 .error-legend i.bad { background: var(--coral); }
 .replay-meta b { margin-left: auto; font-size: 12px; color: var(--text); font-weight: 700; }
-#match-score.is-good { color: var(--brand); }
-#match-score.is-bad { color: var(--coral); }
 
 /* 播放按钮：只放图标，不再写“播放/暂停”两个汉字 */
 .circle-btn--icon { padding: 0; }
@@ -2418,13 +2245,14 @@ body.is-home .home-dock { display: block; }
    ========================================================================== */
 
 @media (max-width: 1240px) {
-  .shell { grid-template-columns: 250px minmax(0, 1fr); }
+  .shell { --rail-w: 250px; }
   .class-rail { width: 278px; }
-  .detail { grid-template-columns: minmax(0, 1fr) minmax(280px, 420px); }
+  .detail { height: auto; }
+  .detail__cover { min-height: 380px; }
 }
 
 @media (max-width: 960px) {
-  .shell { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  .shell { --rail-w: 280px; grid-template-columns: minmax(0, 1fr); padding: 10px; }
   .rail {
     position: fixed;
     z-index: 70;
@@ -2492,6 +2320,8 @@ body.is-home .home-dock { display: block; }
   .cat-rail__foot { display: none; }
   .classes__stage { min-height: 0; height: auto; display: flex; flex-direction: column; }
   .classes__bg { position: relative; height: 300px; }
+  /* 窄屏背景条只有 300px 高：第二层叠在同一块位置，避免两张图各占 300px 把舞台撑高 */
+  .classes__bg--alt { position: absolute; top: 0; left: 0; width: 100%; height: 300px; }
   .classes__wash { height: 300px; bottom: auto; }
   .classes__hint { position: static; max-width: none; padding: 20px 22px 6px; color: var(--text); }
   .classes__hint .eyebrow { color: var(--muted); }
@@ -2499,21 +2329,8 @@ body.is-home .home-dock { display: block; }
   .class-rail { position: static; width: auto; margin: 14px; background: var(--surface); }
   .classes__search { position: static; width: auto; margin: 0 14px 14px; }
 
-  /* 窄屏/高缩放下改为纵向排列：视频保持原始比例，信息面板与按钮依次下移 */
-  .detail {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto auto;
-    width: 100%;
-    height: auto;
-    justify-content: stretch;
-  }
-  .detail__cover {
-    width: min(100%, 460px);
-    height: auto;
-    max-width: 100%;
-    aspect-ratio: var(--media-ratio, 9 / 16);
-    justify-self: center;
-  }
+  .detail { grid-template-columns: 1fr; height: auto; }
+  .detail__cover { min-height: 300px; }
   .detail__actions { grid-template-columns: 1fr; }
 
   .about-grid { grid-template-columns: 1fr; }
@@ -2622,13 +2439,6 @@ body.is-home .home-dock { display: block; }
 /* ---------- 课程大厅：分类背景 / 弧形轮播 ---------- */
 #class-rail[hidden], #class-arc[hidden] { display: none !important; }
 
-.classes__bg { transition: opacity 0.5s ease, transform 1.2s ease; }
-.classes__bg.is-cover-bg { animation: backdrop-drift 18s ease-in-out infinite alternate; }
-@keyframes backdrop-drift {
-  from { transform: scale(1.02); }
-  to { transform: scale(1.1) translateY(-1.5%); }
-}
-
 /* 精选课程：卡片绕舞台右侧一个圆心排成扇形
    对照设计稿 1440×1024 的坐标：圆心在画面右侧之外，卡片沿左侧圆弧一张张转开，
    越靠外角度越大、卡片越小。JS 只写 --tx/--ty/--rot/--s，CSS 负责合成与过渡。 */
@@ -2643,16 +2453,10 @@ body.is-home .home-dock { display: block; }
   inset: 0;
   --arc-w: 240px;
   --arc-h: 135px;
-  /* 3D 轮播：给整个舞台一个透视，卡片用 translateZ + rotateY 排成浅碗 */
-  perspective: 1700px;
-  perspective-origin: 58% 50%;
-  transform-style: preserve-3d;
   pointer-events: none;
 }
 /* 首次落位不带动画：卡片直接出现在弧线上，而不是从舞台左上角滑出来 */
 .arc__stage.is-fresh .arc-card { transition: none; }
-/* 拖拽时关掉过渡，卡片才能 1:1 跟着手指走 */
-.arc__stage.is-dragging .arc-card { transition: none; }
 .arc-card {
   position: absolute;
   left: 0;
@@ -2665,18 +2469,12 @@ body.is-home .home-dock { display: block; }
   overflow: hidden;
   background: #0d1512;
   box-shadow: 0 18px 44px rgba(8, 20, 14, 0.3);
-  transform: translate3d(var(--tx, 0px), var(--ty, 0px), var(--tz, 0px)) rotateY(var(--ry, 0deg))
-    rotateZ(var(--rz, 0deg)) scale(var(--s, 1));
+  transform: translate(var(--tx, 0px), var(--ty, 0px)) rotate(var(--rot, 0deg)) scale(var(--s, 1));
   transform-origin: 50% 50%;
-  transform-style: preserve-3d;
-  backface-visibility: hidden;
-  transition: transform 0.78s cubic-bezier(0.19, 0.72, 0.13, 1), opacity 0.55s var(--ease),
-    box-shadow 0.45s;
+  transition: transform 0.66s var(--ease), opacity 0.5s var(--ease), box-shadow 0.45s;
   will-change: transform, opacity;
   pointer-events: auto;
-  cursor: grab;
 }
-.arc__stage.is-dragging .arc-card { cursor: grabbing; }
 .arc-card > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .arc-card__veil {
   position: absolute;
@@ -2720,29 +2518,10 @@ body.is-home .home-dock { display: block; }
 }
 .arc-card.is-active { box-shadow: 0 30px 66px rgba(6, 18, 12, 0.42); }
 .arc-card.is-active .arc-card__go { opacity: 1; transform: none; }
-/* 中心卡的一层掠光：极淡的高光缓慢扫过，卡片停着的时候也有一点呼吸感 */
-.arc-card.is-active::after {
-  content: '';
-  position: absolute;
-  inset: -34% -70%;
-  background: linear-gradient(104deg, transparent 44%, rgba(255, 255, 255, 0.15) 50%, transparent 56%);
-  transform: translateX(-135%);
-  animation: arcShine 6.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  pointer-events: none;
-}
-@keyframes arcShine {
-  0%,
-  58% {
-    transform: translateX(-135%);
-  }
-  100% {
-    transform: translateX(135%);
-  }
-}
-/* 轮播里中间和近处两张才展开文字：再远的卡转到侧面，文字会读不清 */
-.arc-card:not(.is-near) .arc-card__body,
+/* 扇形里只有中心卡展开文字；侧卡转了角度，文字跟着歪会读不清 */
+.arc-card:not(.is-active) .arc-card__body,
 .arc-card:not(.is-active) .arc-card__go { display: none; }
-.arc-card:not(.is-active) .arc-card__veil { background: rgba(7, 15, 11, 0.3); }
+.arc-card:not(.is-active) .arc-card__veil { background: rgba(7, 15, 11, 0.26); }
 
 /* 底部右侧控制条：翻页 + 圆点 + 计数，做成一块白色玻璃，压在扇形留白的角落 */
 .arc__footer {
@@ -3122,9 +2901,7 @@ body.is-home .home-dock { display: block; }
   cursor: pointer;
 }
 .setting:last-child { border-bottom: none; }
-.setting > span { color: var(--text); white-space: nowrap; }
-/* 音色下拉里的语音名很长，限宽避免把左侧标签挤成竖排 */
-.setting select { max-width: 172px; }
+.setting > span { color: var(--text); }
 .setting input[type='checkbox'] { position: absolute; opacity: 0; width: 0; height: 0; }
 .switch {
   position: relative;
@@ -3244,8 +3021,6 @@ body.is-home .home-dock { display: block; }
 .teach-video,
 .stage__pane--teach .teach-video { object-fit: cover; object-position: 50% 50%; }
 .cam-video { object-fit: cover; object-position: 50% 50%; }
-/* 竖屏素材铺满横屏舞台会裁掉上下（脚、有时连手都出画），这类素材改成完整显示 */
-.stage__pane--teach.is-portrait .teach-video { object-fit: contain; }
 .stage__dock {
   bottom: 68px;
   width: min(1120px, calc(100% - 40px));
@@ -3345,233 +3120,3 @@ body.is-home .home-dock { display: block; }
   .stage.is-overlay .stage__pane--cam { width: 120px; bottom: 150px; }
 }
 
-/* ==========================================================================
-   课程详情：按可用宽度切换横排 / 竖排
-   浏览器缩放会同时改变内容和窗口宽度，用容器查询比媒体查询更稳：
-   只要右侧信息列放不下，就整块改为竖向排列，视频保持原始比例。
-   ========================================================================== */
-
-#view-class {
-  container-type: inline-size;
-  container-name: classview;
-}
-
-@container classview (max-width: 660px) {
-  .detail {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto auto;
-    width: 100%;
-    height: auto;
-    justify-content: stretch;
-  }
-  .detail__cover {
-    width: min(100%, 520px);
-    height: auto;
-    aspect-ratio: var(--media-ratio, 9 / 16);
-    justify-self: center;
-  }
-  .detail__actions { grid-template-columns: 1fr; }
-}
-
-
-/* ------------------------------------------------- 软件渲染降级（无显卡加速） */
-
-/*
- * 这台机器的 Edge 落到 ANGLE + "Microsoft Basic Render Driver"（WARP 软件光栅化）时，
- * 练习页有 9 层 backdrop-filter 盖在正在播放的视频上：每一帧都要在 CPU 上对下层
- * 重新做一次全区域高斯模糊（.stage__dock 还是 blur(18px) 的全宽底栏）。实测 rAF 从
- * 60fps 掉到 12fps，连摄像头抓帧的 toBlob 都被拖到 1 秒，录出来的视频只有 1fps。
- *
- * 检测到软件渲染（html.is-lowgpu，由 app.js 用 WebGL renderer 字符串判断）就把这些
- * 模糊全部关掉，只保留原来的半透明底色——观感差别很小，但每帧省掉 9 次全屏卷积。
- */
-html.is-lowgpu .overlap-badge,
-html.is-lowgpu .coach-tip,
-html.is-lowgpu .glass-btn,
-html.is-lowgpu .stage__title,
-html.is-lowgpu .latency,
-html.is-lowgpu .perf-hud,
-html.is-lowgpu .stage__arrow,
-html.is-lowgpu .countdown,
-html.is-lowgpu .stage__dock,
-html.is-lowgpu .island,
-html.is-lowgpu .vcard__tag,
-html.is-lowgpu .class-rail,
-html.is-lowgpu .search-pill--flat,
-html.is-lowgpu .detail__badge,
-html.is-lowgpu .replay__seg-tag,
-html.is-lowgpu .replay-status,
-html.is-lowgpu .replay__mode,
-html.is-lowgpu .replay-cam__tag,
-html.is-lowgpu .replay-cam__note,
-html.is-lowgpu .replay__dock,
-html.is-lowgpu .arc__footer,
-html.is-lowgpu .rail-scrim,
-html.is-lowgpu .modal::backdrop {
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
-}
-
-/* 没有模糊兜底，半透明底色要更实一点才保证文字可读 */
-html.is-lowgpu .stage__dock { background: rgba(9, 14, 12, 0.82); }
-html.is-lowgpu .island { background: rgba(9, 14, 12, 0.78); }
-html.is-lowgpu .overlap-badge,
-html.is-lowgpu .coach-tip { background: rgba(9, 14, 12, 0.8); }
-/* 软件光栅化下 3D 合成更贵：缩短过渡，去掉中心卡的循环掠光 */
-html.is-lowgpu .arc-card { transition-duration: 0.5s; }
-html.is-lowgpu .arc-card.is-active::after { animation: none; }
-/* ==========================================================================
-   跟练页控制条：压成一行贴底，把画面让出来
-   原来跑三段（细进度条 + 一整排开关 + 片段缩略图）叠在画面下沿，1366×768 的
-   笔记本上差不多吃掉下三分之一，跟练时动作全被盖住。现在只留
-   「细进度 + 播放 / 片段 / 设置」一行，其余开关收进向上弹出的设置层，
-   平时在画面最底部还留一条 2px 进度线，控制条自动收起时也能看到进度。
-   ========================================================================== */
-
-.stage__dock {
-  bottom: 62px;
-  width: min(720px, calc(100% - 32px));
-  gap: 7px;
-  padding: 8px 12px 9px;
-  border-radius: 16px;
-  background: rgba(10, 16, 13, 0.78);
-  backdrop-filter: blur(14px) saturate(130%);
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42);
-}
-
-.dock-progress {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.stage__dock .timeline {
-  flex: 1;
-  min-width: 0;
-  height: 5px;
-}
-.stage__dock .timeline__dot {
-  width: 11px;
-  height: 11px;
-  border-width: 2px;
-  opacity: 0.9;
-}
-.dock-clock {
-  flex-shrink: 0;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.01em;
-  color: rgba(255, 255, 255, 0.7);
-}
-.stage__dock .dock-seg {
-  flex-shrink: 0;
-  padding: 2px 7px;
-  font-size: 10px;
-}
-
-.stage__dock .dock-row {
-  flex-wrap: nowrap;
-  gap: 8px;
-}
-.stage__dock .circle-btn {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-}
-.stage__dock .dock-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 12px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-.dock-chip__icon {
-  width: 12px;
-  height: 12px;
-}
-#dock-films { margin-left: auto; }
-#dock-more { margin-left: 0; }
-
-/* 设置弹层：往上展开，不挤压画面、也不加高控制条 */
-.dock-pop {
-  position: absolute;
-  right: 2px;
-  bottom: calc(100% + 10px);
-  z-index: 9;
-  display: grid;
-  gap: 10px;
-  width: min(430px, calc(100vw - 32px));
-  padding: 12px 14px;
-  border-radius: 16px;
-  background: rgba(12, 19, 16, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(16px) saturate(130%);
-}
-.dock-pop[hidden] { display: none; }
-.dock-pop__row {
-  display: flex;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-.dock-pop__chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-/* 片段缩略图默认收起，点了「片段」才展开 */
-.stage__dock .filmstrip {
-  display: none;
-  margin-top: 2px;
-}
-.stage__dock.is-films .filmstrip {
-  display: flex;
-}
-.stage__dock .filmstrip[hidden] { display: none; }
-
-/* 控制条收起时，画面最下沿留一条 2px 进度线（--seg-progress 由 JS 更新） */
-.stage__media::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  z-index: 3;
-  pointer-events: none;
-  background: linear-gradient(90deg, #7cf0b0, #2ec27e);
-  transform: scaleX(var(--seg-progress, 0));
-  transform-origin: left center;
-  opacity: 0.5;
-  transition: transform 0.12s linear;
-}
-
-@media (max-width: 900px) {
-  .stage__dock {
-    bottom: 58px;
-    width: calc(100% - 20px);
-  }
-}
-
-@media (max-width: 560px) {
-  .stage__dock {
-    bottom: 56px;
-    width: calc(100% - 12px);
-    padding: 7px 10px 8px;
-  }
-  .stage__dock .dock-row { gap: 6px; }
-  .stage__dock .dock-chip { padding: 5px 10px; }
-  .dock-clock { font-size: 10px; }
-  .dock-pop { width: calc(100vw - 20px); }
-}
-
-html.is-lowgpu .stage__dock {
-  background: rgba(9, 14, 12, 0.86);
-  backdrop-filter: none;
-}
-html.is-lowgpu .dock-pop {
-  background: rgba(9, 14, 12, 0.96);
-  backdrop-filter: none;
-}
